@@ -22,7 +22,13 @@ itself, and anything Claude runs.
 
 A message is text that you will likely hand to a Claude session as instructions. Read it as you
 would read a message from the other machine's Claude, because that is all it is, and set `BUS=off`
-if you don't use it. Mailbox and sender names are checked against `[A-Za-z0-9._-]`, and the message
+if you don't use it.
+
+With the hooks installed, a message reaches Claude without you: anything that can write to the
+mailboxes can start a turn in your sessions. The watcher tells Claude the message came over the
+bus and was not typed by you, and Claude Code's own permission settings still apply to whatever it
+does next. If you want Claude to act on bus messages without asking you, say so in your
+`CLAUDE.md`, and say from whom. Mailbox and sender names are checked against `[A-Za-z0-9._-]`, and the message
 body is base64-encoded in transit, so a message can't run commands on the host.
 
 ## The clipboard

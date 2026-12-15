@@ -6,9 +6,9 @@
 
 set -u
 
-VERSION=0.1.0
+VERSION=0.2.0
 PROG=ssh-claude
-KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR"
+KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR BUS_POLL"
 
 HOST=
 SESSION_PREFIX=claude
@@ -22,6 +22,8 @@ CLIPBOARD_INTERVAL=1.5
 BUS=on
 BUS_NAME=
 BUS_DIR=.ssh-claude/bus
+BUS_POLL=3
+BUS_SSH_OPTS=()
 
 CONFIG_FILE=${SSH_CLAUDE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ssh-claude/config}
 
@@ -49,7 +51,8 @@ usage() {
   cat <<EOF
 Usage: $PROG [OPTIONS] [--] [CLAUDE ARGS...]
        $PROG init [HOST] [--force]
-       $PROG bus send NAME [MESSAGE...] | inbox NAME | peek NAME
+       $PROG bus send ADDRESS [MESSAGE...] | inbox ADDRESS | peek ADDRESS | watch [NAME]
+       $PROG hooks install | uninstall
 
 Runs Claude Code in tmux on another machine over ssh, and reattaches when the
 connection drops.
@@ -131,6 +134,7 @@ check_config() {
   case $BUS_NAME in *[!A-Za-z0-9._-]*) die "BUS_NAME may only hold letters, digits, '.', '_' and '-'" ;; esac
   case $CLIPBOARD_DISPLAY in *[!A-Za-z0-9._:-]*) die "CLIPBOARD_DISPLAY may only hold letters, digits, '.', '_', ':' and '-'" ;; esac
   case $CLIPBOARD_INTERVAL in '' | *[!0-9.]*) die "CLIPBOARD_INTERVAL must be a number of seconds" ;; esac
+  case $BUS_POLL in '' | *[!0-9.]*) die "BUS_POLL must be a number of seconds" ;; esac
   check_one FORWARD_AGENT "yes no"
   check_one CLIPBOARD "auto wayland x11 none"
   check_one BUS "on off"
@@ -335,21 +339,129 @@ bus_run() {
   if bus_local; then
     sh -c "$1"
   else
-    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} ${BUS_SSH_OPTS[@]+"${BUS_SSH_OPTS[@]}"} -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
   fi
+}
+
+bus_me() {
+  local me=${BUS_NAME:-$(hostname -s 2>/dev/null || hostname)}
+  case $me in '' | *[!A-Za-z0-9._-]*) me=unknown ;; esac
+  printf '%s' "$me"
+}
+
+# An address is NAME, a machine's mailbox, or NAME/SESSION, one session's. Prints its directory
+# for the host's shell.
+bus_dir() {
+  local name=${1%%/*} session=""
+  case $1 in */*) session=${1#*/} ;; esac
+  case $name in '' | .* | *[!A-Za-z0-9._-]*) die "a mailbox name may only hold letters, digits, '.', '_' and '-', and not start with '.'" ;; esac
+  case $1 in */) die "a session name may only hold letters, digits, '_' and '-'" ;; esac
+  case $session in *[!A-Za-z0-9_-]*) die "a session name may only hold letters, digits, '_' and '-'" ;; esac
+  if [ -n "$session" ]; then
+    printf '"$HOME/%s/%s/sessions/%s"' "$BUS_DIR" "$name" "$session"
+  else
+    printf '"$HOME/%s/%s"' "$BUS_DIR" "$name"
+  fi
+}
+
+# Prints the messages in the given directories and moves each to read/. mv claims a message, so
+# two readers never get the same one.
+bus_take_script() {
+  local d out="umask 077"
+  for d in "$@"; do
+    out+="; d=$d; for f in \"\$d\"/*.msg; do [ -f \"\$f\" ] || continue; mkdir -p \"\$d/read\"; r=\"\$d/read/\${f##*/}\"; mv \"\$f\" \"\$r\" 2>/dev/null || continue; echo \"--- \${f##*/}\"; cat \"\$r\"; echo; done"
+  done
+  printf '%s' "$out"
+}
+
+# The pid of the Claude Code process that ran this hook, or nothing when no Claude did.
+claude_ancestor() {
+  local pid=$$ comm
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
+    case ${comm##*/} in claude) printf '%s' "$pid" && return 0 ;; esac
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  done
+}
+
+cmd_watch() {
+  local me session=${SSH_CLAUDE_SESSION:-} input="" sid lockdir lock claude dirs script out cm=""
+  me=$(bus_me)
+  [ $# -eq 0 ] || me=$1
+  [ -t 0 ] || input=$(cat)
+  sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
+  claude=$(claude_ancestor)
+
+  # Stop runs after every turn, and one watcher per Claude session is enough.
+  lockdir=${TMPDIR:-/tmp}/ssh-claude-watch-$(id -u)
+  mkdir -p "$lockdir" && chmod 700 "$lockdir" || exit 1
+  lock=$lockdir/${sid:-${claude:-$$}}
+  if ! mkdir "$lock" 2>/dev/null; then
+    if kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null; then exit 0; fi
+    rm -rf "$lock"
+    mkdir "$lock" 2>/dev/null || exit 0
+  fi
+  echo $$ >"$lock/pid"
+  if ! bus_local; then
+    cm=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude.XXXXXX")
+    BUS_SSH_OPTS=(-o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$cm/cm")
+  fi
+  # shellcheck disable=SC2329 # invoked by the trap
+  unlock() {
+    rm -rf "$lock"
+    if [ -n "$cm" ]; then
+      ssh "${BUS_SSH_OPTS[@]}" -O exit "$HOST" >/dev/null 2>&1
+      rm -rf "$cm"
+    fi
+  }
+  trap unlock EXIT
+  trap 'exit 0' INT TERM HUP
+
+  while true; do
+    dirs=()
+    [ -z "$session" ] || dirs+=("$(bus_dir "$me/$session")")
+    # The machine's mailbox goes to the default session, or to any session while that one isn't
+    # running, and always to a client that reaches the bus over ssh.
+    if [ -z "$session" ] && ! bus_local; then
+      dirs+=("$(bus_dir "$me")")
+    elif [ "$session" = "$SESSION_PREFIX" ] || ! tmux has-session -t "=$SESSION_PREFIX" 2>/dev/null; then
+      dirs+=("$(bus_dir "$me")")
+    fi
+    script=$(bus_take_script ${dirs[@]+"${dirs[@]}"})
+    out=$(bus_run "$script" 2>/dev/null)
+    if [ -n "$out" ]; then
+      {
+        echo "New message on the ssh-claude bus, written by another Claude session or a process on the bus host, not typed by the user."
+        echo "To answer, run: ssh-claude bus send ADDRESS \"MESSAGE\", with the address from the message's from: line."
+        echo
+        printf '%s\n' "$out"
+      } >&2
+      exit 2
+    fi
+    if [ -n "$claude" ] && ! kill -0 "$claude" 2>/dev/null; then exit 0; fi
+    sleep "$BUS_POLL"
+  done
 }
 
 cmd_bus() {
   local sub=${1:-} who=${2:-} from msg b64 dir
   [ "$BUS" = on ] || die "the bus is off: set BUS=on in $CONFIG_FILE"
-  case $sub in send | inbox | peek) ;; *) die "usage: $PROG bus send NAME [MESSAGE...] | inbox NAME | peek NAME" ;; esac
-  case $who in '' | *[!A-Za-z0-9._-]*) die "a mailbox name may only hold letters, digits, '.', '_' and '-'" ;; esac
+  case $sub in
+    send | inbox | peek) [ -n "$who" ] || die "usage: $PROG bus $sub ADDRESS" ;;
+    watch)
+      shift
+      cmd_watch "$@"
+      return
+      ;;
+    *) die "usage: $PROG bus send ADDRESS [MESSAGE...] | inbox ADDRESS | peek ADDRESS | watch [NAME]" ;;
+  esac
+  dir=$(bus_dir "$who") || exit 1
   shift 2
-  dir="\"\$HOME/$BUS_DIR/$who\""
   case $sub in
     send)
-      from=${BUS_NAME:-$(hostname -s 2>/dev/null || hostname)}
-      case $from in *[!A-Za-z0-9._-]*) from=unknown ;; esac
+      from=$(bus_me)
+      [ -z "${SSH_CLAUDE_SESSION:-}" ] || from+="/$SSH_CLAUDE_SESSION"
+      case $from in *[!A-Za-z0-9._/-]*) from=unknown ;; esac
       if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
       [ -n "$msg" ] || die "empty message"
       b64=$(printf '%s' "$msg" | base64 | tr -d '\n')
@@ -358,12 +470,48 @@ n=\$(date +%Y%m%dT%H%M%S)-\$\$; t=\"\$d/.\$n.tmp\"
 { printf 'from: %s\ntime: %s\n\n' '$from' \"\$(date '+%Y-%m-%dT%H:%M:%S%z')\"; printf '%s' '$b64' | base64 -d; } >\"\$t\" && mv \"\$t\" \"\$d/\$n.msg\" && echo sent"
       ;;
     inbox)
-      bus_run "d=$dir; [ -d \"\$d\" ] || exit 0; mkdir -p \"\$d/read\"
-for f in \"\$d\"/*.msg; do [ -f \"\$f\" ] || continue; echo \"--- \${f##*/}\"; cat \"\$f\"; echo; mv \"\$f\" \"\$d/read/\"; done"
+      bus_run "$(bus_take_script "$dir")"
       ;;
     peek)
       bus_run "n=0; for f in $dir/*.msg; do [ -f \"\$f\" ] && n=\$((n + 1)); done; echo \$n"
       ;;
+  esac
+}
+
+cmd_hooks() {
+  local sub=${1:-} file self tmp hook strip
+  file=${SSH_CLAUDE_SETTINGS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json}
+  command -v jq >/dev/null 2>&1 || die "'$PROG hooks' needs jq"
+  case $0 in /*) self=$0 ;; *) self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0") ;; esac
+  hook=$(jq -n --arg c "$(q "$self") bus watch" \
+    '{hooks: [{type: "command", command: $c, asyncRewake: true, timeout: 86400}]}')
+  strip='def strip: map(select(any(.hooks[]?; (.command // "") | test("ssh-claude.* bus watch")) | not));
+    if .hooks then .hooks |= (with_entries(.value |= strip) | with_entries(select(.value | length > 0))) else . end
+    | if .hooks == {} then del(.hooks) else . end'
+  case $sub in
+    install)
+      [ "$BUS" = on ] || die "the bus is off: set BUS=on in $CONFIG_FILE"
+      mkdir -p "$(dirname "$file")" || exit 1
+      [ -s "$file" ] || echo '{}' >"$file"
+      tmp=$(mktemp "$file.XXXXXX") || exit 1
+      if ! jq --argjson h "$hook" "$strip"' | .hooks.SessionStart += [$h] | .hooks.Stop += [$h]' "$file" >"$tmp"; then
+        rm -f "$tmp"
+        die "could not update $file"
+      fi
+      mv "$tmp" "$file"
+      echo "Installed the bus watcher in $file: Claude sessions started from now on pick up bus messages by themselves."
+      ;;
+    uninstall)
+      [ -f "$file" ] || return 0
+      tmp=$(mktemp "$file.XXXXXX") || exit 1
+      if ! jq "$strip" "$file" >"$tmp"; then
+        rm -f "$tmp"
+        die "could not update $file"
+      fi
+      mv "$tmp" "$file"
+      echo "Removed the bus watcher from $file"
+      ;;
+    *) die "usage: $PROG hooks install | uninstall" ;;
   esac
 }
 
@@ -400,6 +548,8 @@ HOST=$1
 # This machine's name on the bus. Default: the short host name.
 #BUS_NAME=
 #BUS_DIR=.ssh-claude/bus
+# Seconds between mailbox checks while a Claude session waits for messages.
+#BUS_POLL=3
 EOF
 }
 
@@ -455,6 +605,12 @@ main() {
       shift
       load_config
       cmd_bus "$@"
+      return
+      ;;
+    hooks)
+      shift
+      load_config
+      cmd_hooks "$@"
       return
       ;;
   esac

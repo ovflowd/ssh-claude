@@ -7,6 +7,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CLI=$ROOT/bin/ssh-claude
 BASH_UNDER_TEST=${TEST_BASH:-bash}
+BASE_TMP=${TMPDIR:-/tmp}
 PASS=0
 FAIL=0
 
@@ -14,10 +15,11 @@ for v in $(env | sed -n 's/^\(SSH_CLAUDE_[A-Z_]*\)=.*/\1/p'); do unset "$v"; don
 unset SSH_AUTH_SOCK WAYLAND_DISPLAY DISPLAY
 
 setup() {
-  WORK=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude-test.XXXXXX")
+  WORK=$(mktemp -d "$BASE_TMP/ssh-claude-test.XXXXXX") || exit 1
   export FAKE_DIR=$WORK/fake HOME=$WORK/home XDG_CONFIG_HOME=$WORK/config
   export SHELL=$ROOT/tests/fakes/fakeshell PATH=$ROOT/tests/fakes:$PATH XDG_RUNTIME_DIR=$WORK/run
-  mkdir -p "$FAKE_DIR" "$HOME" "$XDG_RUNTIME_DIR"
+  export TMPDIR=$WORK/tmp SSH_CLAUDE_BUS_POLL=0.1
+  mkdir -p "$FAKE_DIR" "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
 }
 
 teardown() {
@@ -44,7 +46,7 @@ fail() {
   CURRENT_FAILED=1
 }
 
-expect_rc() { [ "$RC" -eq "$1" ] || fail "exit code $RC, expected $1"; }
+expect_rc() { [ "$RC" = "$1" ] || fail "exit code $RC, expected $1"; }
 expect_out() { [[ $OUT == *"$1"* ]] || fail "output lacks: $1"; }
 expect_file_line() { grep -qxF -- "$2" "$1" 2>/dev/null || fail "$(basename "$1") lacks line: $2"; }
 expect_session() {
@@ -348,6 +350,142 @@ test_bus_rejects_bad_names() {
   expect_out "mailbox name may only hold"
   run bus send 'a$(id)' hi
   expect_rc 1
+}
+
+# Runs "bus watch" as a hook would, for the Claude session $1, and waits up to 5 seconds for it.
+watch() {
+  local sid=$1 i=0
+  shift
+  printf '{"session_id": "%s", "hook_event_name": "Stop"}' "$sid" |
+    "$BASH_UNDER_TEST" "$CLI" bus watch "$@" >"$WORK/watch.out" 2>"$WORK/watch.err" &
+  WATCH_PID=$!
+  while kill -0 "$WATCH_PID" 2>/dev/null && [ $i -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$WATCH_PID" 2>/dev/null; then
+    RC=running
+  else
+    wait "$WATCH_PID"
+    RC=$?
+  fi
+  OUT=$(cat "$WORK/watch.err")
+}
+
+stop_watch() {
+  kill "$WATCH_PID" 2>/dev/null
+  wait "$WATCH_PID" 2>/dev/null
+}
+
+test_bus_session_addresses() {
+  config 'HOST=fakehost' 'BUS_NAME=desk'
+  SSH_CLAUDE_SESSION=claude-2 run bus send laptop "from a session"
+  run bus inbox laptop
+  expect_out "from: desk/claude-2"
+  run bus send desk/claude-2 "to a session"
+  [ -n "$(find "$HOME/.ssh-claude/bus/desk/sessions/claude-2" -name '*.msg')" ] || fail "not in the session's mailbox"
+  run bus peek desk
+  expect_out 0
+  run bus inbox desk/claude-2
+  expect_out "to a session"
+}
+
+test_bus_rejects_bad_session_addresses() {
+  config 'HOST=fakehost'
+  run bus send 'desk/a.b' hi
+  expect_rc 1
+  run bus send 'desk/' hi
+  expect_rc 1
+  run bus send '../desk' hi
+  expect_rc 1
+}
+
+test_watch_delivers_to_its_session() {
+  config 'BUS_NAME=desk'
+  sessions 'claude 1' 'claude-2 1'
+  run bus send desk/claude-2 "for claude-2"
+  SSH_CLAUDE_SESSION=claude-2 watch sid-1
+  expect_rc 2
+  expect_out "New message on the ssh-claude bus"
+  expect_out "for claude-2"
+}
+
+test_watch_leaves_the_machine_mailbox_to_the_default_session() {
+  config 'BUS_NAME=desk'
+  sessions 'claude 1' 'claude-2 1'
+  run bus send desk "for the machine"
+  SSH_CLAUDE_SESSION=claude-2 watch sid-2
+  expect_rc running
+  stop_watch
+  run bus peek desk
+  expect_out 1
+  SSH_CLAUDE_SESSION=claude watch sid-1
+  expect_rc 2
+  expect_out "for the machine"
+}
+
+test_watch_takes_the_machine_mailbox_without_a_default_session() {
+  config 'BUS_NAME=desk'
+  sessions 'claude-2 1'
+  run bus send desk "for the machine"
+  SSH_CLAUDE_SESSION=claude-2 watch sid-2
+  expect_rc 2
+  expect_out "for the machine"
+}
+
+test_watch_over_ssh() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  SSH_CLAUDE_SESSION=claude run bus send laptop "for the laptop"
+  watch sid-1
+  expect_rc 2
+  expect_out "from: laptop/claude"
+  expect_out "for the laptop"
+}
+
+test_watch_waits_for_a_message() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  printf '{"session_id": "sid-1"}' | "$BASH_UNDER_TEST" "$CLI" bus watch 2>"$WORK/watch.err" &
+  WATCH_PID=$!
+  sleep 0.5
+  kill -0 "$WATCH_PID" 2>/dev/null || fail "watch ended without a message"
+  run bus send laptop "late message"
+  wait "$WATCH_PID"
+  RC=$?
+  OUT=$(cat "$WORK/watch.err")
+  expect_rc 2
+  expect_out "late message"
+}
+
+test_one_watcher_per_claude_session() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  watch sid-1
+  expect_rc running
+  local first=$WATCH_PID
+  watch sid-1
+  expect_rc 0
+  watch sid-2
+  expect_rc running
+  stop_watch
+  WATCH_PID=$first
+  stop_watch
+  [ -z "$(find "$TMPDIR" -path '*ssh-claude-watch*' -mindepth 2)" ] || fail "locks left behind"
+}
+
+test_hooks_install_and_uninstall() {
+  command -v jq >/dev/null 2>&1 || return 0
+  export SSH_CLAUDE_SETTINGS=$WORK/settings.json
+  printf '{"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}' >"$SSH_CLAUDE_SETTINGS"
+  run hooks install
+  expect_rc 0
+  run hooks install
+  [ "$(jq '.hooks.SessionStart | length' "$SSH_CLAUDE_SETTINGS")" = 1 ] || fail "SessionStart: $(cat "$SSH_CLAUDE_SETTINGS")"
+  [ "$(jq '.hooks.Stop | length' "$SSH_CLAUDE_SETTINGS")" = 2 ] || fail "Stop: $(cat "$SSH_CLAUDE_SETTINGS")"
+  [ "$(jq '.hooks.Stop[1].hooks[0].asyncRewake' "$SSH_CLAUDE_SETTINGS")" = true ] || fail "not asyncRewake"
+  jq -r '.hooks.Stop[1].hooks[0].command' "$SSH_CLAUDE_SETTINGS" | grep -q "^'$CLI' bus watch$" || fail "command: $(jq -r '.hooks.Stop[1].hooks[0].command' "$SSH_CLAUDE_SETTINGS")"
+  run hooks uninstall
+  expect_rc 0
+  [ "$(jq -c . "$SSH_CLAUDE_SETTINGS")" = '{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}' ] || fail "uninstall left: $(cat "$SSH_CLAUDE_SETTINGS")"
+  unset SSH_CLAUDE_SETTINGS
 }
 
 test_init() {

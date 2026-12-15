@@ -1,8 +1,9 @@
 #!/bin/sh
-# list-sessions prints $FAKE_DIR/sessions; new-session runs its command as tmux would.
+# list-sessions and has-session read $FAKE_DIR/sessions; new-session runs its command as tmux would.
 printf '%s\n' "$*" >>"$FAKE_DIR/tmux.log"
 for a; do last=$a; done
 case $* in
+  *has-session*) grep -q "^${last#=} " "$FAKE_DIR/sessions" 2>/dev/null ;;
   *list-sessions*) [ -f "$FAKE_DIR/sessions" ] && cat "$FAKE_DIR/sessions" || exit 1 ;;
   *new-session*) exec "$SHELL" -c "$last" ;;
 esac

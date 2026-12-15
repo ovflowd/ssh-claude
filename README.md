@@ -47,7 +47,8 @@ ok    claude
 ok    wl-paste (clipboard: wayland)
 ```
 
-For the message bus, also install `ssh-claude` on the host.
+For the message bus, also install `ssh-claude` on the host, and give it a config with the host's
+`BUS_NAME` and no `HOST`.
 
 ## Usage
 
@@ -106,6 +107,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `BUS` | `on` | `off`: `ssh-claude bus` refuses to run |
 | `BUS_NAME` | the short host name | This machine's name on the bus, shown as `from:` |
 | `BUS_DIR` | `.ssh-claude/bus` | Where the mailboxes live on the host, under its home |
+| `BUS_POLL` | `3` | Seconds between mailbox checks while a Claude session waits for messages |
 
 ## How it works
 
@@ -140,6 +142,22 @@ The tests on main fail on macOS, can you check?
 `send` reads the message from stdin when you give none, `inbox` prints the messages and moves them
 to `read/`, and `peek` counts them. On the host, and inside a session, `ssh-claude bus` reads the
 local mailboxes; elsewhere it reaches them over ssh.
+
+An address is a machine, `devbox`, or one of its sessions, `devbox/claude-2`. A message sent from
+inside a session says so in its `from:` line, so a reply to that address reaches the same session.
+A message to the machine goes to its default session, or to whichever session is running when that
+one isn't.
+
+To have messages arrive without asking, install the hooks on each machine:
+
+```sh
+ssh-claude hooks install     # into $CLAUDE_CONFIG_DIR/settings.json, or ~/.claude/settings.json
+```
+
+Each Claude session then runs `ssh-claude bus watch` in the background, from its start and after
+every turn. When a message for it arrives, the watcher hands it to Claude, which starts a turn even
+if it was idle. `ssh-claude hooks uninstall` takes them out again. They need `jq`, and Claude Code
+with `asyncRewake` hooks.
 
 [docs/how-it-works.md](docs/how-it-works.md) has the details, and [docs/security.md](docs/security.md)
 what the clipboard, the bus and agent forwarding expose.

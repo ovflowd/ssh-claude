@@ -72,6 +72,29 @@ file and renames it to `TIMESTAMP-PID.msg`, so `inbox` never reads half a messag
 travels base64-encoded, so quotes and newlines arrive intact. The directories are made with
 `umask 077`.
 
+A session's own mailbox is `NAME/sessions/SESSION/`. `send` signs a message `from: NAME/SESSION`
+inside a session started by ssh-claude, and `from: NAME` elsewhere. Reading a message moves it to
+`read/` first, and only the reader whose `mv` succeeds prints it, so two readers never get the same
+message.
+
 `ssh-claude bus` works on the host's own files when it has no `HOST`, or runs inside a session
 (`SSH_CLAUDE_SESSION` is set). Elsewhere it runs the same commands over ssh, with `BatchMode=yes`,
 so it fails instead of asking for a password.
+
+### Delivery without asking
+
+`ssh-claude hooks install` adds `ssh-claude bus watch` to Claude Code's `SessionStart` and `Stop`
+hooks, as an `asyncRewake` hook: it runs in the background, and when it exits with code 2, Claude
+Code shows its output to Claude and starts a turn, even in an idle session.
+
+The watcher checks every `BUS_POLL` seconds:
+
+- the session's own mailbox, inside a session started by ssh-claude;
+- the machine's mailbox, if this is the default session (`SESSION_PREFIX`), or that session isn't
+  running, or this is a client that reaches the bus over ssh. So a message to the machine reaches
+  one session, and the default one first.
+
+When it finds messages, it takes them, prints them and exits 2. The next `Stop` starts a new
+watcher. A lock per Claude session, under `$TMPDIR/ssh-claude-watch-UID/`, keeps it to one
+watcher, and the watcher exits when its Claude process does. On a client, the checks share one ssh
+connection (`ControlMaster`), and a failed check is tried again at the next one.

@@ -56,6 +56,17 @@ agent, they win over the link. Make them skip that when `SSH_CLAUDE_SESSION` is 
 That's tmux, not `ssh-claude`: add `set -s set-clipboard on` to the host's `~/.tmux.conf`, run
 `tmux source ~/.tmux.conf`, and allow clipboard access in your terminal's settings.
 
+## Messages don't arrive by themselves
+
+- Run `ssh-claude hooks install` on that machine, then start Claude again: hooks load when a session
+  starts.
+- `ps ax | grep 'bus watch'` should show one watcher per Claude session. If there is none, run
+  `ssh-claude bus watch` in a terminal: it waits, and prints the next message for it.
+- A message to the machine goes to its default session while that one runs. Send to
+  `NAME/SESSION` to reach another one.
+- Claude reads the message but doesn't act on it: it came from the bus, not from you, and Claude
+  treats it that way. See [security](security.md#the-bus).
+
 ## `ssh-claude bus` asks nothing and fails
 
 The bus uses `BatchMode=yes`, so it never asks for a password. It needs a key, or an agent, that

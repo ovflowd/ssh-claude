@@ -1,0 +1,7 @@
+#!/bin/sh
+{
+  echo "session=$SSH_CLAUDE_SESSION"
+  echo "sock=${SSH_AUTH_SOCK:-}"
+  echo "color=$COLORTERM"
+  for a; do echo "arg=$a"; done
+} >"$FAKE_DIR/claude.log"

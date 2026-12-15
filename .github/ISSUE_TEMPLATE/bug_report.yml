@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as the README says
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Leave out your host names, user names and anything else private from the config and output.
+  - type: input
+    id: version
+    attributes:
+      label: ssh-claude version and commit
+      description: The output of `ssh-claude --version`, and the commit you installed.
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client
+      description: OS, `bash --version`, and the terminal.
+      placeholder: macOS 26.2, bash 3.2.57, iTerm2 3.6
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Distribution, login shell, `tmux -V`, and Wayland or X11.
+      placeholder: Fedora 44, zsh 5.9, tmux 3.5a, Wayland
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Your config
+      description: Without the host name.
+      render: text
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The command you ran and what you saw.
+    validations:
+      required: true

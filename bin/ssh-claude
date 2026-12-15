@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# ssh-claude: run Claude Code in tmux on another machine, over ssh.
+# https://github.com/ovflowd/ssh-claude
+#
+# Written for bash 3.2, the version macOS ships.
+
+set -u
+
+VERSION=0.1.0
+PROG=ssh-claude
+KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR"
+
+HOST=
+SESSION_PREFIX=claude
+REMOTE_COMMAND=claude
+SSH_OPTIONS=
+FORWARD_AGENT=no
+AGENT_LINK=.ssh/ssh-claude-agent.sock
+CLIPBOARD=auto
+CLIPBOARD_DISPLAY=
+CLIPBOARD_INTERVAL=1.5
+BUS=on
+BUS_NAME=
+BUS_DIR=.ssh-claude/bus
+
+CONFIG_FILE=${SSH_CLAUDE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ssh-claude/config}
+
+die() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+  exit 1
+}
+
+# Quotes one word for the remote POSIX shell.
+q() {
+  local s=$1 out="'"
+  while [[ $s == *"'"* ]]; do
+    out+="${s%%"'"*}'\\''"
+    s=${s#*"'"}
+  done
+  printf '%s' "$out$s'"
+}
+
+# The remote login shell may be zsh or fish, so every remote command runs in sh.
+in_sh() {
+  printf 'sh -c %s' "$(q "$1")"
+}
+
+usage() {
+  cat <<EOF
+Usage: $PROG [OPTIONS] [--] [CLAUDE ARGS...]
+       $PROG init [HOST] [--force]
+       $PROG bus send NAME [MESSAGE...] | inbox NAME | peek NAME
+
+Runs Claude Code in tmux on another machine over ssh, and reattaches when the
+connection drops.
+
+Options:
+  --session NAME   Open the tmux session NAME, taking it over if it is attached
+  --attach         Take over the default session, even if it is attached elsewhere
+  --new            Open a new session, never an existing one
+  --list           List the tmux sessions on the host
+  -h, --help       Show this help
+  --version        Print the version
+
+Without an option, $PROG reattaches the default session if nobody is attached
+to it, or else the first free $SESSION_PREFIX-N session. Claude's arguments apply
+only when the session is new.
+
+Config: $CONFIG_FILE
+EOF
+}
+
+is_key() {
+  case " $KEYS " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+trim() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
+load_config() {
+  local line key value n=0
+  if [ -f "$CONFIG_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      n=$((n + 1))
+      line=$(trim "$line")
+      case $line in '' | '#'*) continue ;; esac
+      case $line in *=*) ;; *) die "$CONFIG_FILE:$n: expected KEY=value" ;; esac
+      key=$(trim "${line%%=*}")
+      value=$(trim "${line#*=}")
+      case $value in
+        \"*\") value=${value#\"} value=${value%\"} ;;
+        \'*\') value=${value#\'} value=${value%\'} ;;
+      esac
+      is_key "$key" || die "$CONFIG_FILE:$n: unknown key $key"
+      printf -v "$key" '%s' "$value"
+    done <"$CONFIG_FILE"
+  fi
+  load_env
+  check_config
+}
+
+load_env() {
+  local key var value isset
+  for key in $KEYS; do
+    var=SSH_CLAUDE_$key
+    eval "isset=\${$var+x}"
+    if [ -n "$isset" ]; then
+      eval "value=\$$var"
+      printf -v "$key" '%s' "$value"
+    fi
+  done
+}
+
+check_one() {
+  local value
+  eval "value=\$$1"
+  case " $2 " in *" $value "*) [ -n "$value" ] && return 0 ;; esac
+  die "$1 must be one of: $2 (not '$value')"
+}
+
+check_config() {
+  case $HOST in -*) die "HOST must not start with '-'" ;; esac
+  case $SESSION_PREFIX in '' | *[!A-Za-z0-9_-]*) die "SESSION_PREFIX may only hold letters, digits, '_' and '-'" ;; esac
+  case $BUS_DIR in '' | /* | *..* | *[!A-Za-z0-9._/-]*) die "BUS_DIR must be a path under the home directory, without '..'" ;; esac
+  case $AGENT_LINK in /* | *..* | *[!A-Za-z0-9._/-]*) die "AGENT_LINK must be a path under the home directory, without '..'" ;; esac
+  case $BUS_NAME in *[!A-Za-z0-9._-]*) die "BUS_NAME may only hold letters, digits, '.', '_' and '-'" ;; esac
+  case $CLIPBOARD_DISPLAY in *[!A-Za-z0-9._:-]*) die "CLIPBOARD_DISPLAY may only hold letters, digits, '.', '_', ':' and '-'" ;; esac
+  case $CLIPBOARD_INTERVAL in '' | *[!0-9.]*) die "CLIPBOARD_INTERVAL must be a number of seconds" ;; esac
+  check_one FORWARD_AGENT "yes no"
+  check_one CLIPBOARD "auto wayland x11 none"
+  check_one BUS "on off"
+  [ -n "$REMOTE_COMMAND" ] || die "REMOTE_COMMAND must not be empty"
+  SSH_OPTS=()
+  [ -z "$SSH_OPTIONS" ] || read -r -a SSH_OPTS <<<"$SSH_OPTIONS"
+  [ "$FORWARD_AGENT" = no ] || SSH_OPTS+=(-A)
+}
+
+need_host() {
+  [ -n "$HOST" ] || die "no host: run '$PROG init HOST', or set SSH_CLAUDE_HOST"
+}
+
+remote() {
+  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+}
+
+pick_session() {
+  local mode=$1 list name n=2
+  list=$(remote "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null; true") ||
+    die "could not reach $HOST"
+  # A session is free if it does not exist, or exists with nobody attached.
+  free() { ! grep -q "^$1 " <<<"$list" || grep -qx "$1 0" <<<"$list"; }
+  unused() { ! grep -q "^$1 " <<<"$list"; }
+  name=$SESSION_PREFIX
+  if [ "$mode" = new ]; then
+    while ! unused "$name"; do
+      name=$SESSION_PREFIX-$n
+      n=$((n + 1))
+    done
+  else
+    while ! free "$name"; do
+      name=$SESSION_PREFIX-$n
+      n=$((n + 1))
+    done
+  fi
+  printf '%s' "$name"
+}
+
+# Claude Code turns on keyboard, mouse, focus and paste modes. When the connection drops it cannot
+# turn them off, and the local terminal keeps them.
+reset_terminal() {
+  [ -t 1 ] || return 0
+  printf '\033[<99u\033[>4;0m\033[?1000l\033[?1002l\033[?1003l\033[?1005l\033[?1006l\033[?1015l\033[?1004l\033[?2004l\033[?2026l\033[?1l\033>\033[?1049l\033[?25h'
+  [ -t 0 ] || return 0
+  local saved
+  saved=$(stty -g)
+  stty -icanon -echo min 0 time 1
+  while [ -n "$(dd bs=256 count=1 2>/dev/null)" ]; do :; done
+  stty "$saved"
+}
+
+clip_remote_env() {
+  case $1 in
+    wayland)
+      printf '%s' 'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; export XDG_RUNTIME_DIR; '
+      if [ -n "$CLIPBOARD_DISPLAY" ]; then
+        printf 'WAYLAND_DISPLAY=%s; ' "$CLIPBOARD_DISPLAY"
+      else
+        printf '%s' 'WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-$(ls "$XDG_RUNTIME_DIR" 2>/dev/null | grep -x "wayland-[0-9]*" | head -n 1)}; '
+      fi
+      printf '%s' 'export WAYLAND_DISPLAY; '
+      ;;
+    x11)
+      printf 'DISPLAY=${DISPLAY:-%s}; export DISPLAY; ' "${CLIPBOARD_DISPLAY:-:0}"
+      ;;
+  esac
+}
+
+clip_detect() {
+  local probe
+  probe="if command -v wl-paste >/dev/null 2>&1 && ( $(clip_remote_env wayland) [ -S \"\$XDG_RUNTIME_DIR/\$WAYLAND_DISPLAY\" ] ); then echo wayland;
+elif command -v xclip >/dev/null 2>&1 && ( $(clip_remote_env x11) d=\${DISPLAY#*:}; [ -S \"/tmp/.X11-unix/X\${d%%.*}\" ] ); then echo x11;
+else echo none; fi"
+  "$@" "$probe" 2>/dev/null </dev/null || echo none
+}
+
+# Copies PNG images between the local macOS clipboard and the remote one, both ways, while the
+# session is open. Text needs none of this: tmux passes it back with OSC 52.
+clip_sync() {
+  local tmp dir backend env types read write cnt last="" rlast="" h
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude.XXXXXX") || return
+  tmp=$dir/clip.png
+  local copts=(${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$dir/cm")
+  # shellcheck disable=SC2329 # invoked indirectly
+  rsh() { ssh "${copts[@]}" "$HOST" "$(in_sh "$1")"; }
+  # shellcheck disable=SC2329 # invoked by the trap
+  stop() {
+    ssh "${copts[@]}" -O exit "$HOST" >/dev/null 2>&1
+    rm -rf "$dir"
+    exit 0
+  }
+  trap stop EXIT INT TERM HUP
+
+  backend=$CLIPBOARD
+  [ "$backend" != auto ] || backend=$(clip_detect rsh)
+  case $backend in
+    wayland)
+      types='wl-paste --list-types'
+      read='wl-paste --type image/png'
+      write='wl-copy --type image/png'
+      ;;
+    x11)
+      types='xclip -selection clipboard -t TARGETS -o'
+      read='xclip -selection clipboard -t image/png -o'
+      write='xclip -selection clipboard -t image/png -i'
+      ;;
+    *) stop ;;
+  esac
+  env=$(clip_remote_env "$backend")
+
+  while true; do
+    cnt=$(osascript -e 'clipboard info' 2>/dev/null)
+    if [[ $cnt == *PNGf* && $cnt != "$last" ]]; then
+      osascript -e "set f to open for access POSIX file \"$tmp\" with write permission" \
+        -e 'set eof f to 0' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1
+      if [ -s "$tmp" ]; then
+        rlast=$(cksum <"$tmp")
+        rsh "$env $write >/dev/null 2>&1" <"$tmp" >/dev/null 2>&1
+      fi
+    fi
+    last=$cnt
+    if rsh "$env $types 2>/dev/null" </dev/null 2>/dev/null | grep -qx image/png; then
+      rsh "$env $read 2>/dev/null" </dev/null >"$tmp" 2>/dev/null
+      h=$(cksum <"$tmp")
+      if [ -s "$tmp" ] && [ "$h" != "$rlast" ]; then
+        rlast=$h
+        osascript -e "set the clipboard to (read (POSIX file \"$tmp\") as «class PNGf»)" >/dev/null 2>&1
+        last=$(osascript -e 'clipboard info' 2>/dev/null)
+      fi
+    fi
+    sleep "$CLIPBOARD_INTERVAL"
+  done
+}
+
+can_sync_clipboard() {
+  [ "$CLIPBOARD" != none ] && [ -t 1 ] && [ "$(uname)" = Darwin ] && command -v osascript >/dev/null 2>&1
+}
+
+cmd_open() {
+  local mode=$1 sess=$2 rc syncpid="" cmd arg inner outer="" link
+  shift 2
+  need_host
+  case $mode in
+    auto | new) sess=$(pick_session "$mode") || exit 1 ;;
+    attach) sess=$SESSION_PREFIX ;;
+  esac
+  case $sess in '' | *[!A-Za-z0-9_-]*) die "a session name may only hold letters, digits, '_' and '-'" ;; esac
+
+  cmd=$REMOTE_COMMAND
+  for arg in "$@"; do cmd+=" $(q "$arg")"; done
+  inner="exec env SSH_CLAUDE_SESSION=$(q "$sess") COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
+  if [ -n "$AGENT_LINK" ]; then
+    # The session keeps the SSH_AUTH_SOCK of the connection that started it. A link that each new
+    # connection repoints keeps agent forwarding working after a reattach.
+    link="\"\$HOME/$AGENT_LINK\""
+    inner="[ -L $link ] && export SSH_AUTH_SOCK=$link; $inner"
+    outer="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
+  fi
+  outer+="exec tmux -u new-session -A -D -s $(q "$sess") $(q "$inner")"
+
+  if can_sync_clipboard; then
+    clip_sync &
+    syncpid=$!
+  fi
+  # shellcheck disable=SC2329 # invoked by the trap
+  finish() {
+    [ -z "$syncpid" ] || kill "$syncpid" 2>/dev/null
+    reset_terminal
+  }
+  trap 'finish; exit 130' INT TERM HUP
+  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -t "$HOST" "$(in_sh "$outer")"
+  rc=$?
+  trap - INT TERM HUP
+  finish
+  return "$rc"
+}
+
+cmd_list() {
+  need_host
+  remote "tmux list-sessions 2>/dev/null || echo 'no sessions'"
+}
+
+bus_local() {
+  [ -z "$HOST" ] || [ -n "${SSH_CLAUDE_SESSION:-}" ]
+}
+
+bus_run() {
+  if bus_local; then
+    sh -c "$1"
+  else
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+  fi
+}
+
+cmd_bus() {
+  local sub=${1:-} who=${2:-} from msg b64 dir
+  [ "$BUS" = on ] || die "the bus is off: set BUS=on in $CONFIG_FILE"
+  case $sub in send | inbox | peek) ;; *) die "usage: $PROG bus send NAME [MESSAGE...] | inbox NAME | peek NAME" ;; esac
+  case $who in '' | *[!A-Za-z0-9._-]*) die "a mailbox name may only hold letters, digits, '.', '_' and '-'" ;; esac
+  shift 2
+  dir="\"\$HOME/$BUS_DIR/$who\""
+  case $sub in
+    send)
+      from=${BUS_NAME:-$(hostname -s 2>/dev/null || hostname)}
+      case $from in *[!A-Za-z0-9._-]*) from=unknown ;; esac
+      if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
+      [ -n "$msg" ] || die "empty message"
+      b64=$(printf '%s' "$msg" | base64 | tr -d '\n')
+      bus_run "umask 077; d=$dir; mkdir -p \"\$d/read\" || exit 1
+n=\$(date +%Y%m%dT%H%M%S)-\$\$; t=\"\$d/.\$n.tmp\"
+{ printf 'from: %s\ntime: %s\n\n' '$from' \"\$(date '+%Y-%m-%dT%H:%M:%S%z')\"; printf '%s' '$b64' | base64 -d; } >\"\$t\" && mv \"\$t\" \"\$d/\$n.msg\" && echo sent"
+      ;;
+    inbox)
+      bus_run "d=$dir; [ -d \"\$d\" ] || exit 0; mkdir -p \"\$d/read\"
+for f in \"\$d\"/*.msg; do [ -f \"\$f\" ] || continue; echo \"--- \${f##*/}\"; cat \"\$f\"; echo; mv \"\$f\" \"\$d/read/\"; done"
+      ;;
+    peek)
+      bus_run "n=0; for f in $dir/*.msg; do [ -f \"\$f\" ] && n=\$((n + 1)); done; echo \$n"
+      ;;
+  esac
+}
+
+config_template() {
+  cat <<EOF
+# ssh-claude configuration: KEY=value, one per line. Every key also reads SSH_CLAUDE_<KEY> from the
+# environment, which wins over this file. https://github.com/ovflowd/ssh-claude#configuration
+
+# The machine to run Claude on: an ssh destination or a Host alias from ~/.ssh/config.
+HOST=$1
+
+# tmux session names: PREFIX, then PREFIX-2, PREFIX-3 when the first is attached elsewhere.
+#SESSION_PREFIX=claude
+
+# What runs in the session, through the remote user's login shell, so aliases work.
+#REMOTE_COMMAND=claude
+
+# Extra ssh options, split on spaces. Anything harder belongs in ~/.ssh/config.
+#SSH_OPTIONS=
+
+# yes: forward your ssh agent (ssh -A), so signing and git over ssh work on the remote.
+#FORWARD_AGENT=no
+
+# Where the remote keeps a link to the current agent socket, under its home. Empty: no link.
+#AGENT_LINK=.ssh/ssh-claude-agent.sock
+
+# Image clipboard sync with a macOS client: auto, wayland, x11 or none.
+#CLIPBOARD=auto
+#CLIPBOARD_DISPLAY=
+#CLIPBOARD_INTERVAL=1.5
+
+# The message bus between this machine and the remote: on or off.
+#BUS=on
+# This machine's name on the bus. Default: the short host name.
+#BUS_NAME=
+#BUS_DIR=.ssh-claude/bus
+EOF
+}
+
+cmd_init() {
+  local host="" force=no arg
+  for arg in "$@"; do
+    case $arg in
+      --force) force=yes ;;
+      -*) die "unknown option $arg" ;;
+      *) host=$arg ;;
+    esac
+  done
+  if [ -f "$CONFIG_FILE" ] && [ "$force" = no ]; then
+    die "$CONFIG_FILE exists: edit it, or run '$PROG init --force' to replace it"
+  fi
+  if [ -z "$host" ]; then
+    [ -t 0 ] || die "usage: $PROG init HOST"
+    read -r -p "Host to run Claude on (ssh destination or alias): " host
+  fi
+  [ -n "$host" ] || die "no host given"
+  load_env
+  HOST=$host
+  check_config
+  mkdir -p "$(dirname "$CONFIG_FILE")" || exit 1
+  config_template "$host" >"$CONFIG_FILE" || exit 1
+  echo "Wrote $CONFIG_FILE"
+
+  echo "Checking $host..."
+  remote "for c in tmux base64; do command -v \$c >/dev/null 2>&1 && echo \"ok    \$c\" || echo \"MISSING \$c\"; done
+\"\$SHELL\" -lic $(q "command -v ${REMOTE_COMMAND%% *}") </dev/null >/dev/null 2>&1 && echo $(q "ok    $REMOTE_COMMAND") || echo $(q "MISSING $REMOTE_COMMAND (in a login shell)")
+command -v wl-paste >/dev/null 2>&1 && echo 'ok    wl-paste (clipboard: wayland)'
+command -v xclip >/dev/null 2>&1 && echo 'ok    xclip (clipboard: x11)'
+true" || die "could not reach $host over ssh"
+}
+
+main() {
+  local mode=auto sess=""
+  case ${1:-} in
+    -h | --help)
+      usage
+      return 0
+      ;;
+    --version)
+      echo "$PROG $VERSION"
+      return 0
+      ;;
+    init)
+      shift
+      cmd_init "$@"
+      return
+      ;;
+    bus)
+      shift
+      load_config
+      cmd_bus "$@"
+      return
+      ;;
+  esac
+  load_config
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --list) mode=list ;;
+      --attach) mode=attach ;;
+      --new) mode=new ;;
+      --session)
+        [ $# -ge 2 ] || die "--session needs a name"
+        mode=named sess=$2
+        shift
+        ;;
+      --session=*) mode=named sess=${1#*=} ;;
+      --)
+        shift
+        break
+        ;;
+      *) break ;;
+    esac
+    shift
+  done
+  if [ "$mode" = list ]; then
+    cmd_list
+  else
+    cmd_open "$mode" "$sess" "$@"
+  fi
+}
+
+main "$@"

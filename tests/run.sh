@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# Runs ssh-claude against fake ssh, tmux, login shell and claude commands, so no host is needed.
+# TEST_BASH picks the bash that runs ssh-claude, for example /bin/bash 3.2 on macOS.
+
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CLI=$ROOT/bin/ssh-claude
+BASH_UNDER_TEST=${TEST_BASH:-bash}
+PASS=0
+FAIL=0
+
+for v in $(env | sed -n 's/^\(SSH_CLAUDE_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+unset SSH_AUTH_SOCK
+
+setup() {
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude-test.XXXXXX")
+  export FAKE_DIR=$WORK/fake HOME=$WORK/home XDG_CONFIG_HOME=$WORK/config
+  export SHELL=$ROOT/tests/fakes/fakeshell PATH=$ROOT/tests/fakes:$PATH
+  mkdir -p "$FAKE_DIR" "$HOME"
+}
+
+teardown() {
+  rm -rf "$WORK"
+}
+
+run() {
+  OUT=$("$BASH_UNDER_TEST" "$CLI" "$@" 2>&1)
+  RC=$?
+}
+
+config() {
+  mkdir -p "$XDG_CONFIG_HOME/ssh-claude"
+  printf '%s\n' "$@" >"$XDG_CONFIG_HOME/ssh-claude/config"
+}
+
+sessions() {
+  printf '%s\n' "$@" >"$FAKE_DIR/sessions"
+}
+
+fail() {
+  printf '  FAIL: %s\n' "$*"
+  printf '    rc=%s output:\n%s\n' "$RC" "$OUT" | sed 's/^/    /'
+  CURRENT_FAILED=1
+}
+
+expect_rc() { [ "$RC" -eq "$1" ] || fail "exit code $RC, expected $1"; }
+expect_out() { [[ $OUT == *"$1"* ]] || fail "output lacks: $1"; }
+expect_file_line() { grep -qxF -- "$2" "$1" 2>/dev/null || fail "$(basename "$1") lacks line: $2"; }
+expect_session() {
+  grep 'new-session' "$FAKE_DIR/tmux.log" | grep -q -- "-s $1 " || fail "session is not $1: $(grep new-session "$FAKE_DIR/tmux.log")"
+}
+
+t() {
+  CURRENT_FAILED=0
+  setup
+  "$1"
+  teardown
+  if [ "$CURRENT_FAILED" -eq 0 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok   %s\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %s\n' "$1"
+  fi
+}
+
+test_version_and_help() {
+  run --version
+  expect_rc 0
+  expect_out "ssh-claude "
+  run --help
+  expect_rc 0
+  expect_out "Usage: ssh-claude"
+}
+
+test_needs_a_host() {
+  run
+  expect_rc 1
+  expect_out "no host"
+}
+
+test_config_parsing() {
+  config '# comment' '' '  HOST = "fakehost"  ' "SESSION_PREFIX='work'"
+  sessions
+  run
+  expect_rc 0
+  expect_session work
+}
+
+test_config_unknown_key() {
+  config 'HOST=fakehost' 'HSOT=typo'
+  run
+  expect_rc 1
+  expect_out "config:2: unknown key HSOT"
+}
+
+test_config_bad_value() {
+  config 'HOST=fakehost' 'CLIPBOARD=wayland1'
+  run
+  expect_rc 1
+  expect_out "CLIPBOARD must be one of"
+}
+
+test_config_line_without_equals() {
+  config 'HOST fakehost'
+  run
+  expect_rc 1
+  expect_out "config:1: expected KEY=value"
+}
+
+test_env_overrides_config() {
+  config 'HOST=unreachable'
+  sessions
+  SSH_CLAUDE_HOST=fakehost run
+  expect_rc 0
+}
+
+test_host_cannot_be_an_option() {
+  SSH_CLAUDE_HOST=-oProxyCommand=x run
+  expect_rc 1
+  expect_out "HOST must not start with '-'"
+}
+
+test_new_default_session() {
+  config 'HOST=fakehost'
+  run
+  expect_rc 0
+  expect_session claude
+  expect_file_line "$FAKE_DIR/claude.log" "session=claude"
+  expect_file_line "$FAKE_DIR/claude.log" "color=truecolor"
+}
+
+test_reattaches_detached_default() {
+  config 'HOST=fakehost'
+  sessions 'claude 0'
+  run
+  expect_session claude
+}
+
+test_attached_default_opens_next() {
+  config 'HOST=fakehost'
+  sessions 'claude 1'
+  run
+  expect_session claude-2
+}
+
+test_reuses_detached_numbered_session() {
+  config 'HOST=fakehost'
+  sessions 'claude 1' 'claude-2 1' 'claude-3 0'
+  run
+  expect_session claude-3
+}
+
+test_skips_attached_numbered_sessions() {
+  config 'HOST=fakehost'
+  sessions 'claude 2' 'claude-2 1' 'claude-3 1' 'other 0'
+  run
+  expect_session claude-4
+}
+
+test_prefix_match_is_exact() {
+  config 'HOST=fakehost'
+  sessions 'claude-old 1' 'claude2 1'
+  run
+  expect_session claude
+}
+
+test_new_never_reuses() {
+  config 'HOST=fakehost'
+  sessions 'claude 0' 'claude-2 0'
+  run --new
+  expect_session claude-3
+}
+
+test_named_session() {
+  config 'HOST=fakehost'
+  run --session notes
+  expect_session notes
+  run --session=notes2
+  expect_session notes2
+}
+
+test_named_session_rejects_odd_names() {
+  config 'HOST=fakehost'
+  run --session 'a;b'
+  expect_rc 1
+  expect_out "session name may only hold"
+}
+
+test_attach_takes_over_default() {
+  config 'HOST=fakehost'
+  sessions 'claude 1'
+  run --attach
+  expect_session claude
+  grep -q -- "new-session -A -D" "$FAKE_DIR/tmux.log" || fail "attach does not detach other clients"
+}
+
+test_arguments_reach_claude_unchanged() {
+  config 'HOST=fakehost'
+  # shellcheck disable=SC2016
+  run -- --resume "it's \"quoted\"" 'two  spaces' '$HOME `id`' ';exit 1' '--'
+  expect_rc 0
+  expect_file_line "$FAKE_DIR/claude.log" "arg=--resume"
+  expect_file_line "$FAKE_DIR/claude.log" "arg=it's \"quoted\""
+  expect_file_line "$FAKE_DIR/claude.log" "arg=two  spaces"
+  # shellcheck disable=SC2016
+  expect_file_line "$FAKE_DIR/claude.log" 'arg=$HOME `id`'
+  expect_file_line "$FAKE_DIR/claude.log" "arg=;exit 1"
+  expect_file_line "$FAKE_DIR/claude.log" "arg=--"
+}
+
+test_first_unknown_argument_starts_claude_args() {
+  config 'HOST=fakehost'
+  run -c --new
+  expect_session claude
+  expect_file_line "$FAKE_DIR/claude.log" "arg=-c"
+  expect_file_line "$FAKE_DIR/claude.log" "arg=--new"
+}
+
+test_remote_command() {
+  config 'HOST=fakehost' 'REMOTE_COMMAND=claude --model opus'
+  run
+  expect_file_line "$FAKE_DIR/claude.log" "arg=--model"
+  expect_file_line "$FAKE_DIR/claude.log" "arg=opus"
+}
+
+test_agent_link() {
+  config 'HOST=fakehost'
+  SSH_AUTH_SOCK=$WORK/agent.sock run
+  expect_rc 0
+  [ "$(readlink "$HOME/.ssh/ssh-claude-agent.sock")" = "$WORK/agent.sock" ] || fail "agent link not made"
+  expect_file_line "$FAKE_DIR/claude.log" "sock=$HOME/.ssh/ssh-claude-agent.sock"
+}
+
+test_no_agent_no_link() {
+  config 'HOST=fakehost'
+  run
+  [ ! -e "$HOME/.ssh/ssh-claude-agent.sock" ] || fail "link made without an agent"
+  expect_file_line "$FAKE_DIR/claude.log" "sock="
+}
+
+test_agent_link_off() {
+  config 'HOST=fakehost' 'AGENT_LINK='
+  SSH_AUTH_SOCK=$WORK/agent.sock run
+  [ ! -e "$HOME/.ssh/ssh-claude-agent.sock" ] || fail "link made with AGENT_LINK empty"
+}
+
+test_forward_agent_and_ssh_options() {
+  config 'HOST=fakehost' 'FORWARD_AGENT=yes' 'SSH_OPTIONS=-p 2222 -o Compression=yes'
+  run
+  grep -q -- "-p 2222 -o Compression=yes -A .*-t fakehost" "$FAKE_DIR/ssh.log" || fail "ssh options: $(cat "$FAKE_DIR/ssh.log")"
+}
+
+test_unreachable_host() {
+  config 'HOST=unreachable'
+  run
+  expect_rc 1
+  expect_out "could not reach unreachable"
+}
+
+test_list() {
+  config 'HOST=fakehost'
+  sessions 'claude: 1 windows'
+  run --list
+  expect_rc 0
+  expect_out "claude: 1 windows"
+  rm "$FAKE_DIR/sessions"
+  run --list
+  expect_out "no sessions"
+}
+
+test_bus_over_ssh() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  run bus peek desk
+  expect_out 0
+  run bus send desk "it's a \"test\" with \$HOME"
+  expect_rc 0
+  expect_out sent
+  printf 'second\nline\n' | "$BASH_UNDER_TEST" "$CLI" bus send desk >/dev/null
+  run bus peek desk
+  expect_out 2
+  run bus inbox desk
+  expect_rc 0
+  expect_out "from: laptop"
+  expect_out "it's a \"test\" with \$HOME"
+  expect_out "second
+line"
+  run bus peek desk
+  expect_out 0
+  [ "$(find "$HOME/.ssh-claude/bus/desk/read" -name "*.msg" | wc -l | tr -d ' ')" = 2 ] || fail "messages not moved to read/"
+  [ "$(find "$HOME/.ssh-claude/bus/desk" -name '*.msg' -perm -044 | wc -l | tr -d ' ')" = 0 ] || fail "message readable by others"
+}
+
+test_bus_local_inside_session() {
+  config 'HOST=unreachable'
+  SSH_CLAUDE_SESSION=claude run bus send laptop hello
+  expect_rc 0
+  SSH_CLAUDE_SESSION=claude run bus inbox laptop
+  expect_out hello
+}
+
+test_bus_local_without_host() {
+  run bus send laptop hello
+  expect_rc 0
+  run bus inbox laptop
+  expect_out hello
+}
+
+test_bus_off() {
+  config 'HOST=fakehost' 'BUS=off'
+  run bus send desk hi
+  expect_rc 1
+  expect_out "the bus is off"
+}
+
+test_bus_rejects_bad_names() {
+  config 'HOST=fakehost'
+  run bus send '../x' hi
+  expect_rc 1
+  expect_out "mailbox name may only hold"
+  run bus send 'a$(id)' hi
+  expect_rc 1
+}
+
+test_init() {
+  run init fakehost
+  expect_rc 0
+  expect_out "Wrote"
+  expect_out "ok    tmux"
+  expect_file_line "$XDG_CONFIG_HOME/ssh-claude/config" "HOST=fakehost"
+  run init otherhost
+  expect_rc 1
+  expect_out "exists"
+  run init otherhost --force
+  expect_rc 0
+  expect_file_line "$XDG_CONFIG_HOME/ssh-claude/config" "HOST=otherhost"
+}
+
+test_init_reads_environment() {
+  SSH_CLAUDE_SSH_OPTIONS='-p 2222' run init fakehost
+  expect_rc 0
+  grep -q -- "-p 2222" "$FAKE_DIR/ssh.log" || fail "init ignored SSH_CLAUDE_SSH_OPTIONS"
+}
+
+test_init_template_loads() {
+  run init fakehost
+  run --list
+  expect_rc 0
+}
+
+test_init_needs_host_without_terminal() {
+  run init </dev/null
+  expect_rc 1
+  expect_out "usage: ssh-claude init HOST"
+}
+
+for f in $(declare -F | sed -n 's/^declare -f \(test_.*\)/\1/p'); do t "$f"; done
+printf '\n%s passed, %s failed (%s)\n' "$PASS" "$FAIL" "$("$BASH_UNDER_TEST" -c 'echo bash $BASH_VERSION')"
+[ "$FAIL" -eq 0 ]

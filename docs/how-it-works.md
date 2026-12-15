@@ -1,0 +1,72 @@
+# How it works
+
+## Sessions
+
+Before it connects, `ssh-claude` runs `tmux list-sessions` on the host and picks a name:
+
+1. `--session NAME` and `--attach` use that name, or `SESSION_PREFIX`, and take the session over
+   from any other terminal (`tmux new-session -D`).
+2. `--new` takes the first of `claude`, `claude-2`, `claude-3`... with no session at all.
+3. Otherwise it takes the first of those names that has no session, or a session nobody is
+   attached to. So the default session comes back after a dropped connection, and a second terminal
+   gets `claude-2` instead of stealing the first.
+
+Then it runs, on the host, `tmux -u new-session -A -D -s NAME` with your login shell around
+`REMOTE_COMMAND` and Claude's arguments: `$SHELL -lic 'claude ...'`. The login shell loads your
+`PATH` and aliases, so `REMOTE_COMMAND` can be an alias. Inside the session `SSH_CLAUDE_SESSION`
+holds its name, and `COLORTERM=truecolor` and `CLAUDE_CODE_TMUX_TRUECOLOR=1` give Claude its full
+colors through tmux. `-u` makes tmux use UTF-8 whatever the host's locale says.
+
+Every command `ssh-claude` sends runs in `sh -c`, so the host's login shell only has to pass one
+quoted string along, whether it is bash, zsh or another. Arguments are quoted with single quotes,
+so nothing in them is expanded on the host.
+
+## Terminal modes
+
+Claude Code turns on the kitty keyboard protocol, mouse reporting, focus events and bracketed
+paste. When the connection drops, nothing turns them off, and the local shell starts to receive
+escape codes for every key and mouse move. After ssh exits, `ssh-claude` turns those modes off,
+leaves the alternate screen, shows the cursor and discards the input the terminal had already sent.
+
+## Agent forwarding
+
+A tmux session keeps the environment of the connection that created it, so after a reattach its
+`SSH_AUTH_SOCK` points at a socket that is gone. When the connection has a forwarded agent, each
+connection points `~/.ssh/ssh-claude-agent.sock` (`AGENT_LINK`) at its own socket, and the session
+uses the link. Commit signing, `git push` and `gh` keep working after a reattach.
+
+`FORWARD_AGENT=yes` adds `-A`. `ForwardAgent yes` in `~/.ssh/config` works too, and the link is
+made either way.
+
+## Image clipboard
+
+On a macOS client, `ssh-claude` starts a background loop for as long as ssh runs. Every
+`CLIPBOARD_INTERVAL` seconds it:
+
+1. asks macOS for the clipboard's types with `osascript`. If it holds a PNG image that it did not
+   hold before, it sends the image to the host's clipboard, with `wl-copy` or `xclip`;
+2. asks the host for its clipboard's types. If the host has a PNG image that differs from the last
+   one it saw, it puts it on the Mac's clipboard.
+
+Each check is a command on one shared ssh connection (`ControlMaster`), which the loop closes when
+it ends. With `CLIPBOARD=auto` the loop first checks the host for a Wayland socket and `wl-paste`,
+then for an X11 socket and `xclip`, and stops if it finds neither. Without `CLIPBOARD_DISPLAY` it
+takes `WAYLAND_DISPLAY` from the first `wayland-N` socket in `XDG_RUNTIME_DIR`, or `DISPLAY=:0`.
+
+Only images are synced. Text goes the other way through tmux with OSC 52, with
+`set -s set-clipboard on` in the host's `~/.tmux.conf`, and a terminal that accepts it (iTerm2
+needs "Applications in terminal may access clipboard"). Pasting text into Claude is ordinary
+typing, so it needs nothing.
+
+A Linux client has no image sync yet.
+
+## The bus
+
+Each name has a directory under `~/BUS_DIR/` on the host. `send` writes the message to a hidden
+file and renames it to `TIMESTAMP-PID.msg`, so `inbox` never reads half a message. The message
+travels base64-encoded, so quotes and newlines arrive intact. The directories are made with
+`umask 077`.
+
+`ssh-claude bus` works on the host's own files when it has no `HOST`, or runs inside a session
+(`SSH_CLAUDE_SESSION` is set). Elsewhere it runs the same commands over ssh, with `BatchMode=yes`,
+so it fails instead of asking for a password.

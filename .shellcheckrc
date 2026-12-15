@@ -1,0 +1,3 @@
+# ssh-claude builds commands for the remote shell, so '$' in single quotes and arguments that ssh
+# sends unexpanded are on purpose.
+disable=SC2016,SC2029

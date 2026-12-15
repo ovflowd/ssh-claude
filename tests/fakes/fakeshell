@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for the remote user's login shell: "$SHELL -lic CMD" and "$SHELL -c CMD".
+shift
+exec sh -c "$1"

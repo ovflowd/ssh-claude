@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs the "remote" command locally, through $FAKE_LOGIN_SHELL, as the host "fakehost". The host "unreachable" fails like ssh.
+printf 'ssh %s\n' "$*" >>"$FAKE_DIR/ssh.log"
+while [ $# -gt 0 ]; do
+  case $1 in
+    -O) exit 0 ;;
+    -[bcDEeFIiJLlmOopQRSWw]) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+[ "$1" = unreachable ] && { echo "ssh: Could not resolve hostname unreachable" >&2; exit 255; }
+shift
+exec "${FAKE_LOGIN_SHELL:-sh}" -c "$*"

@@ -45,6 +45,8 @@ agent, they win over the link. Make them skip that when `SSH_CLAUDE_SESSION` is 
 ## Image paste doesn't work
 
 - It needs a macOS client. Linux clients have no image sync yet.
+- In the session, `echo $WAYLAND_DISPLAY $DISPLAY` must print the host's display. If it prints
+  nothing, the session was started some other way: quit Claude there and open it with ssh-claude.
 - On the host, `wl-paste --list-types` or `xclip -selection clipboard -t TARGETS -o` must work from an
   ssh login. A Wayland host needs a running desktop session for your user.
 - If the host has several Wayland displays, set `CLIPBOARD_DISPLAY=wayland-1`, or `:1` for X11.

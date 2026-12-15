@@ -29,7 +29,11 @@ body is base64-encoded in transit, so a message can't run commands on the host.
 
 While a session is open, any PNG image you copy on the Mac goes to the host's clipboard, and
 any PNG image on the host's clipboard comes to your Mac, including ones you didn't copy for Claude.
-Set `CLIPBOARD=none` to turn it off. Images go through ssh and a private temporary directory that
+Set `CLIPBOARD=none` to turn it off.
+
+So that Claude can read that clipboard, the session also gets the host's display. Anything Claude
+runs can then use the desktop session there: read its clipboard, or open a window on its screen.
+`CLIPBOARD=none` leaves the display out too. Images go through ssh and a private temporary directory that
 the loop removes when it ends.
 
 ## The config file

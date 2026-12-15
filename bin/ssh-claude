@@ -200,6 +200,19 @@ clip_remote_env() {
   esac
 }
 
+# Claude reads pasted images with wl-paste or xclip, which need the host's display. A session
+# started over ssh has none.
+session_display_env() {
+  case $CLIPBOARD in
+    wayland) clip_remote_env wayland ;;
+    x11) clip_remote_env x11 ;;
+    auto)
+      clip_remote_env wayland
+      printf '%s' 'if [ -z "$WAYLAND_DISPLAY" ]; then unset WAYLAND_DISPLAY; x=${DISPLAY:-:0}; n=${x#*:}; [ -S "/tmp/.X11-unix/X${n%%.*}" ] && DISPLAY=$x && export DISPLAY; fi; '
+      ;;
+  esac
+}
+
 clip_detect() {
   local probe
   probe="if command -v wl-paste >/dev/null 2>&1 && ( $(clip_remote_env wayland) [ -S \"\$XDG_RUNTIME_DIR/\$WAYLAND_DISPLAY\" ] ); then echo wayland;
@@ -282,7 +295,7 @@ cmd_open() {
 
   cmd=$REMOTE_COMMAND
   for arg in "$@"; do cmd+=" $(q "$arg")"; done
-  inner="exec env SSH_CLAUDE_SESSION=$(q "$sess") COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
+  inner="$(session_display_env)exec env SSH_CLAUDE_SESSION=$(q "$sess") COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
   if [ -n "$AGENT_LINK" ]; then
     # The session keeps the SSH_AUTH_SOCK of the connection that started it. A link that each new
     # connection repoints keeps agent forwarding working after a reattach.
@@ -290,7 +303,7 @@ cmd_open() {
     inner="[ -L $link ] && export SSH_AUTH_SOCK=$link; $inner"
     outer="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
   fi
-  outer+="exec tmux -u new-session -A -D -s $(q "$sess") $(q "$inner")"
+  outer+="exec tmux -u new-session -A -D -s $(q "$sess") $(q "$(in_sh "$inner")")"
 
   if can_sync_clipboard; then
     clip_sync &

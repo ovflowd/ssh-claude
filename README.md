@@ -100,7 +100,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `SSH_OPTIONS` | none | Extra ssh options, split on spaces. Anything harder belongs in `~/.ssh/config` |
 | `FORWARD_AGENT` | `no` | `yes`: forward your ssh agent, as `ssh -A` does. See [security](docs/security.md) |
 | `AGENT_LINK` | `.ssh/ssh-claude-agent.sock` | Where the host keeps a link to the forwarded agent, under its home. Empty: no link |
-| `CLIPBOARD` | `auto` | Image sync with a macOS client: `auto`, `wayland`, `x11` or `none` |
+| `CLIPBOARD` | `auto` | Image paste: `auto`, `wayland`, `x11` or `none`. Also gives the session the host's display |
 | `CLIPBOARD_DISPLAY` | found on the host | The host's `WAYLAND_DISPLAY` (`wayland-1`) or X11 `DISPLAY` (`:0`) |
 | `CLIPBOARD_INTERVAL` | `1.5` | Seconds between clipboard checks |
 | `BUS` | `on` | `off`: `ssh-claude bus` refuses to run |
@@ -118,7 +118,8 @@ keyboard protocol, bracketed paste), which a dropped connection would leave behi
   OSC 52 when `set -s set-clipboard on` is in the host's `~/.tmux.conf`.
 - **Image paste**: while a session is open on a Mac, a background loop copies PNG images between
   the Mac's clipboard and the host's Wayland or X11 clipboard, both ways, over one shared ssh
-  connection. Paste in Claude with Ctrl+V as you would locally.
+  connection. The session gets the host's `WAYLAND_DISPLAY` or `DISPLAY`, so Claude can read that
+  clipboard: paste with Ctrl+V as you would locally.
 - **Agent forwarding**: a tmux session keeps the `SSH_AUTH_SOCK` of the connection that started it,
   which is gone after a reattach. Each connection repoints a link to its own agent, and the session
   uses the link, so signing commits and `git push` keep working.

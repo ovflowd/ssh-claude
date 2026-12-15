@@ -11,13 +11,13 @@ PASS=0
 FAIL=0
 
 for v in $(env | sed -n 's/^\(SSH_CLAUDE_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
-unset SSH_AUTH_SOCK
+unset SSH_AUTH_SOCK WAYLAND_DISPLAY DISPLAY
 
 setup() {
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude-test.XXXXXX")
   export FAKE_DIR=$WORK/fake HOME=$WORK/home XDG_CONFIG_HOME=$WORK/config
-  export SHELL=$ROOT/tests/fakes/fakeshell PATH=$ROOT/tests/fakes:$PATH
-  mkdir -p "$FAKE_DIR" "$HOME"
+  export SHELL=$ROOT/tests/fakes/fakeshell PATH=$ROOT/tests/fakes:$PATH XDG_RUNTIME_DIR=$WORK/run
+  mkdir -p "$FAKE_DIR" "$HOME" "$XDG_RUNTIME_DIR"
 }
 
 teardown() {
@@ -250,6 +250,33 @@ test_forward_agent_and_ssh_options() {
   config 'HOST=fakehost' 'FORWARD_AGENT=yes' 'SSH_OPTIONS=-p 2222 -o Compression=yes'
   run
   grep -q -- "-p 2222 -o Compression=yes -A .*-t fakehost" "$FAKE_DIR/ssh.log" || fail "ssh options: $(cat "$FAKE_DIR/ssh.log")"
+}
+
+test_session_gets_the_wayland_display() {
+  config 'HOST=fakehost'
+  touch "$XDG_RUNTIME_DIR/wayland-1.lock" "$XDG_RUNTIME_DIR/wayland-1"
+  run
+  expect_file_line "$FAKE_DIR/claude.log" "wayland=wayland-1"
+}
+
+test_session_display_override() {
+  config 'HOST=fakehost' 'CLIPBOARD=wayland' 'CLIPBOARD_DISPLAY=wayland-7'
+  run
+  expect_file_line "$FAKE_DIR/claude.log" "wayland=wayland-7"
+}
+
+test_session_without_a_display() {
+  config 'HOST=fakehost'
+  run
+  expect_file_line "$FAKE_DIR/claude.log" "wayland=unset"
+}
+
+test_session_display_off() {
+  config 'HOST=fakehost' 'CLIPBOARD=none'
+  touch "$XDG_RUNTIME_DIR/wayland-1"
+  run
+  expect_file_line "$FAKE_DIR/claude.log" "wayland=unset"
+  expect_file_line "$FAKE_DIR/claude.log" "display=unset"
 }
 
 test_unreachable_host() {

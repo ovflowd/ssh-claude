@@ -48,6 +48,11 @@ On a macOS client, `ssh-claude` starts a background loop for as long as ssh runs
 2. asks the host for its clipboard's types. If the host has a PNG image that differs from the last
    one it saw, it puts it on the Mac's clipboard.
 
+Claude reads a pasted image from the host's clipboard with `wl-paste` or `xclip`, and those need
+the display, which a session started over ssh doesn't have. So `ssh-claude` also exports
+`WAYLAND_DISPLAY` (with `XDG_RUNTIME_DIR`) or `DISPLAY` in the session it starts. `CLIPBOARD=none`
+leaves both out.
+
 Each check is a command on one shared ssh connection (`ControlMaster`), which the loop closes when
 it ends. With `CLIPBOARD=auto` the loop first checks the host for a Wayland socket and `wl-paste`,
 then for an X11 socket and `xclip`, and stops if it finds neither. Without `CLIPBOARD_DISPLAY` it

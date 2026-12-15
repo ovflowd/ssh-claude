@@ -100,7 +100,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `SSH_OPTIONS` | none | Extra ssh options, split on spaces. Anything harder belongs in `~/.ssh/config` |
 | `FORWARD_AGENT` | `no` | `yes`: forward your ssh agent, as `ssh -A` does. See [security](docs/security.md) |
 | `AGENT_LINK` | `.ssh/ssh-claude-agent.sock` | Where the host keeps a link to the forwarded agent, under its home. Empty: no link |
-| `CLIPBOARD` | `auto` | Image paste: `auto`, `wayland`, `x11` or `none`. Also gives the session the host's display |
+| `CLIPBOARD` | `auto` | The host's clipboard, for image paste: `auto`, `wayland`, `x11` or `none`. The session also gets that display |
 | `CLIPBOARD_DISPLAY` | found on the host | The host's `WAYLAND_DISPLAY` (`wayland-1`) or X11 `DISPLAY` (`:0`) |
 | `CLIPBOARD_INTERVAL` | `1.5` | Seconds between clipboard checks |
 | `BUS` | `on` | `off`: `ssh-claude bus` refuses to run |

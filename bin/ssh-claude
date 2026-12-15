@@ -390,7 +390,7 @@ HOST=$1
 # Where the remote keeps a link to the current agent socket, under its home. Empty: no link.
 #AGENT_LINK=.ssh/ssh-claude-agent.sock
 
-# Image clipboard sync with a macOS client: auto, wayland, x11 or none.
+# The host's clipboard, for image paste from a macOS client: auto, wayland, x11 or none.
 #CLIPBOARD=auto
 #CLIPBOARD_DISPLAY=
 #CLIPBOARD_INTERVAL=1.5

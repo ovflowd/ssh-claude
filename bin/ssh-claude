@@ -202,7 +202,13 @@ clip_remote_env() {
       printf '%s' 'export WAYLAND_DISPLAY; '
       ;;
     x11)
-      printf 'DISPLAY=${DISPLAY:-%s}; export DISPLAY; ' "${CLIPBOARD_DISPLAY:-:0}"
+      if [ -n "$CLIPBOARD_DISPLAY" ]; then
+        printf 'DISPLAY=${DISPLAY:-%s}; export DISPLAY; ' "$CLIPBOARD_DISPLAY"
+      else
+        # Only an X server of this user's: another user's (a second desktop session on the seat)
+        # refuses the connection, and a clipboard there would be theirs anyway.
+        printf '%s' 'if [ -z "${DISPLAY:-}" ]; then for s in /tmp/.X11-unix/X*; do if [ -S "$s" ] && [ -O "$s" ]; then DISPLAY=:${s##*/X}; break; fi; done; fi; [ -z "${DISPLAY:-}" ] || export DISPLAY; '
+      fi
       ;;
   esac
 }
@@ -215,7 +221,9 @@ session_display_env() {
     x11) clip_remote_env x11 ;;
     auto)
       clip_remote_env wayland
-      printf '%s' 'if [ -z "$WAYLAND_DISPLAY" ]; then unset WAYLAND_DISPLAY; x=${DISPLAY:-:0}; n=${x#*:}; [ -S "/tmp/.X11-unix/X${n%%.*}" ] && DISPLAY=$x && export DISPLAY; fi; '
+      printf '%s' 'if [ -z "$WAYLAND_DISPLAY" ]; then unset WAYLAND_DISPLAY; '
+      clip_remote_env x11
+      printf '%s' 'n=${DISPLAY#*:}; [ -n "${DISPLAY:-}" ] && [ -S "/tmp/.X11-unix/X${n%%.*}" ] || unset DISPLAY; fi; '
       ;;
   esac
 }

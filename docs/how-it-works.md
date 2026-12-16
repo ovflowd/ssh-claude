@@ -63,7 +63,9 @@ leaves both out.
 Each check is a command on one shared ssh connection (`ControlMaster`), which the loop closes when
 it ends. With `CLIPBOARD=auto` the loop first checks the host for a Wayland socket and `wl-paste`,
 then for an X11 socket and `xclip`, and stops if it finds neither. Without `CLIPBOARD_DISPLAY` it
-takes `WAYLAND_DISPLAY` from the first `wayland-N` socket in `XDG_RUNTIME_DIR`, or `DISPLAY=:0`.
+takes `WAYLAND_DISPLAY` from the first `wayland-N` socket in `XDG_RUNTIME_DIR`, or else the first
+X11 display whose socket in `/tmp/.X11-unix` is yours. Another user's display, such as a second
+desktop session on the same machine, would refuse the connection, and its clipboard isn't yours.
 
 Only images are synced. Text goes the other way through tmux with OSC 52, with
 `set -s set-clipboard on` in the host's `~/.tmux.conf`, and a terminal that accepts it (iTerm2

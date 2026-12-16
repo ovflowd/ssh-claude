@@ -50,6 +50,27 @@ agent, they win over the link. Make them skip that when `SSH_CLAUDE_SESSION` is 
 - On the host, `wl-paste --list-types` or `xclip -selection clipboard -t TARGETS -o` must work from an
   ssh login. A Wayland host needs a running desktop session for your user.
 - If the host has several Wayland displays, set `CLIPBOARD_DISPLAY=wayland-1`, or `:1` for X11.
+- A host with no desktop session of yours, such as a server or a desk where someone else is logged
+  in, has no clipboard to paste from. Give it a headless X server that is always there: install
+  Xvfb and `xauth`, run it as a user service, and set `CLIPBOARD=x11` and `CLIPBOARD_DISPLAY=:99`
+  in the client's config. Then open a new session, because a session keeps the display it started
+  with. With `loginctl enable-linger` it runs without a login:
+
+  ```ini
+  # ~/.config/systemd/user/xvfb-clipboard.service, then: systemctl --user enable --now xvfb-clipboard
+  [Unit]
+  Description=Headless X display :99 for ssh-claude image paste
+
+  [Service]
+  ExecStartPre=/bin/sh -c 'xauth -f "$HOME/.Xauthority" add :99 . "$(mcookie)"'
+  ExecStart=/usr/bin/Xvfb :99 -nolisten tcp -auth %h/.Xauthority -screen 0 640x480x24
+  Restart=on-failure
+
+  [Install]
+  WantedBy=default.target
+  ```
+
+  The cookie in `~/.Xauthority` keeps other users on the host out of that clipboard.
 
 ## Copying text from Claude doesn't reach the Mac
 

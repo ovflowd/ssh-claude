@@ -477,6 +477,64 @@ test_watch_waits_for_a_message() {
   expect_out "late message"
 }
 
+# Two Claude sessions on a laptop, as the processes $A and $B.
+two_claudes() {
+  sleep 30 &
+  A=$!
+  sleep 30 &
+  B=$!
+}
+
+end_claudes() {
+  kill "$A" "$B" 2>/dev/null
+  wait "$A" "$B" 2>/dev/null
+}
+
+test_client_session_signs_and_gets_its_replies() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  two_claudes
+  CLAUDE_PID=$A run bus send desk "from A"
+  run bus inbox desk
+  expect_out "from: laptop/p$A"
+  SSH_CLAUDE_SESSION=claude run bus send "laptop/p$A" "reply to A"
+  CLAUDE_PID=$B watch sid-b
+  expect_rc running
+  stop_watch
+  CLAUDE_PID=$A watch sid-a
+  expect_rc 2
+  expect_out "reply to A"
+  end_claudes
+}
+
+test_client_machine_mail_goes_to_the_last_sender() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  two_claudes
+  CLAUDE_PID=$A run bus send desk "from A"
+  SSH_CLAUDE_SESSION=claude run bus send laptop "for the laptop"
+  CLAUDE_PID=$B watch sid-b
+  expect_rc running
+  stop_watch
+  CLAUDE_PID=$A watch sid-a
+  expect_rc 2
+  expect_out "for the laptop"
+  end_claudes
+}
+
+test_client_machine_mail_after_the_last_sender_ended() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  two_claudes
+  CLAUDE_PID=$A run bus send desk "from A"
+  SSH_CLAUDE_SESSION=claude run bus send laptop "for the laptop"
+  SSH_CLAUDE_SESSION=claude run bus send "laptop/p$A" "left for A"
+  kill "$A"
+  wait "$A" 2>/dev/null
+  CLAUDE_PID=$B watch sid-b
+  expect_rc 2
+  expect_out "for the laptop"
+  expect_out "left for A"
+  end_claudes
+}
+
 test_one_watcher_per_claude_session() {
   config 'HOST=fakehost' 'BUS_NAME=laptop'
   watch sid-1

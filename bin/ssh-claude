@@ -381,9 +381,15 @@ bus_take_script() {
   printf '%s' "$out"
 }
 
-# The pid of the Claude Code process that ran this hook, or nothing when no Claude did.
+# The pid of the Claude Code process that ran this hook, or nothing when no Claude did. Claude
+# Code exports it as CLAUDE_PID; the walk up is for versions that don't, as long as the binary is
+# called claude.
 claude_ancestor() {
   local pid=$$ comm
+  case ${CLAUDE_PID:-} in
+    '' | *[!0-9]*) ;;
+    *) kill -0 "$CLAUDE_PID" 2>/dev/null && printf '%s' "$CLAUDE_PID" && return 0 ;;
+  esac
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
     comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
     case ${comm##*/} in claude) printf '%s' "$pid" && return 0 ;; esac
@@ -391,13 +397,56 @@ claude_ancestor() {
   done
 }
 
+# The session a message is signed with and a watcher reads for: the ssh-claude session, or else
+# pPID for the Claude process, so each of several Claude sessions on a laptop gets its replies.
+bus_session() {
+  local pid
+  if [ -n "${SSH_CLAUDE_SESSION:-}" ]; then
+    printf '%s' "$SSH_CLAUDE_SESSION"
+    return
+  fi
+  pid=$(claude_ancestor)
+  [ -z "$pid" ] || printf 'p%s' "$pid"
+}
+
+# On a client the machine's mailbox belongs to the Claude session that last sent a message from it,
+# for as long as that Claude runs, so a message to the machine reaches the session in the
+# conversation and not whichever watcher polled first. While no such session runs, any session takes
+# the machine's mail, and the mail left for Claude sessions that have ended. Prints the directories
+# to read.
+client_machine_dirs() {
+  local me=$1 label=$2 info def="" name first=1 dirs=""
+  info=$(bus_run "d=$(bus_dir "$me"); cat \"\$d/default\" 2>/dev/null || echo; ls \"\$d/sessions\" 2>/dev/null; true") || return 0
+  while IFS= read -r name; do
+    if [ $first = 1 ]; then
+      def=$name
+      first=0
+    elif [ "$name" != "$label" ] && ! session_running "$name"; then
+      dirs+="$(bus_dir "$me/$name")"$'\n'
+    fi
+  done <<<"$info"
+  if [ -n "$def" ] && [ "$def" != "$label" ] && session_running "$def"; then return 0; fi
+  printf '%s%s\n' "$dirs" "$(bus_dir "$me")"
+}
+
+# Whether a client session label, pPID, names a Claude process still running here. Any other name
+# counts as running, so its mail is never taken.
+session_running() {
+  case $1 in
+    p | p*[!0-9]*) return 0 ;;
+    p*) kill -0 "${1#p}" 2>/dev/null ;;
+    *) return 0 ;;
+  esac
+}
+
 cmd_watch() {
-  local me session=${SSH_CLAUDE_SESSION:-} input="" sid lockdir lock claude dirs script out cm=""
+  local me session=${SSH_CLAUDE_SESSION:-} input="" sid lockdir lock claude label dirs script out cm="" d
   me=$(bus_me)
   [ $# -eq 0 ] || me=$1
   [ -t 0 ] || input=$(cat)
   sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
   claude=$(claude_ancestor)
+  label=$(bus_session)
 
   # Stop runs after every turn, and one watcher per Claude session is enough.
   lockdir=${TMPDIR:-/tmp}/ssh-claude-watch-$(id -u)
@@ -426,11 +475,15 @@ cmd_watch() {
 
   while true; do
     dirs=()
-    [ -z "$session" ] || dirs+=("$(bus_dir "$me/$session")")
-    # The machine's mailbox goes to the default session, or to any session while that one isn't
-    # running, and always to a client that reaches the bus over ssh.
+    [ -z "$label" ] || dirs+=("$(bus_dir "$me/$label")")
+    # On the host, the machine's mailbox goes to the default session, or to any session while that
+    # one isn't running.
     if [ -z "$session" ] && ! bus_local; then
-      dirs+=("$(bus_dir "$me")")
+      if [ -z "$label" ]; then
+        dirs+=("$(bus_dir "$me")")
+      else
+        while IFS= read -r d; do [ -z "$d" ] || dirs+=("$d"); done <<<"$(client_machine_dirs "$me" "$label")"
+      fi
     elif [ "$session" = "$SESSION_PREFIX" ] || ! tmux has-session -t "=$SESSION_PREFIX" 2>/dev/null; then
       dirs+=("$(bus_dir "$me")")
     fi
@@ -451,7 +504,7 @@ cmd_watch() {
 }
 
 cmd_bus() {
-  local sub=${1:-} who=${2:-} from msg b64 dir
+  local sub=${1:-} who=${2:-} from msg b64 dir session mark
   [ "$BUS" = on ] || die "the bus is off: set BUS=on in $CONFIG_FILE"
   case $sub in
     send | inbox | peek) [ -n "$who" ] || die "usage: $PROG bus $sub ADDRESS" ;;
@@ -467,14 +520,20 @@ cmd_bus() {
   case $sub in
     send)
       from=$(bus_me)
-      [ -z "${SSH_CLAUDE_SESSION:-}" ] || from+="/$SSH_CLAUDE_SESSION"
+      session=$(bus_session)
+      [ -z "$session" ] || from+="/$session"
       case $from in *[!A-Za-z0-9._/-]*) from=unknown ;; esac
+      # A Claude session on a client that sends becomes the one its machine's mail goes to.
+      mark=""
+      if ! bus_local && [ -z "${SSH_CLAUDE_SESSION:-}" ] && [ -n "$session" ]; then
+        mark="; m=$(bus_dir "$(bus_me)"); mkdir -p \"\$m\" && printf '%s\\n' '$session' >\"\$m/default\" || true"
+      fi
       if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
       [ -n "$msg" ] || die "empty message"
       b64=$(printf '%s' "$msg" | base64 | tr -d '\n')
       bus_run "umask 077; d=$dir; mkdir -p \"\$d/read\" || exit 1
 n=\$(date +%Y%m%dT%H%M%S)-\$\$; t=\"\$d/.\$n.tmp\"
-{ printf 'from: %s\ntime: %s\n\n' '$from' \"\$(date '+%Y-%m-%dT%H:%M:%S%z')\"; printf '%s' '$b64' | base64 -d; } >\"\$t\" && mv \"\$t\" \"\$d/\$n.msg\" && echo sent"
+{ printf 'from: %s\ntime: %s\n\n' '$from' \"\$(date '+%Y-%m-%dT%H:%M:%S%z')\"; printf '%s' '$b64' | base64 -d; } >\"\$t\" && mv \"\$t\" \"\$d/\$n.msg\" && echo sent$mark"
       ;;
     inbox)
       bus_run "$(bus_take_script "$dir")"

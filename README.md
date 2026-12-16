@@ -145,8 +145,10 @@ local mailboxes; elsewhere it reaches them over ssh.
 
 An address is a machine, `devbox`, or one of its sessions, `devbox/claude-2`. A message sent from
 inside a session says so in its `from:` line, so a reply to that address reaches the same session.
-A message to the machine goes to its default session, or to whichever session is running when that
-one isn't.
+That includes a Claude session on the laptop, which signs as `laptop/pPID` with its Claude
+process's PID. A message to the host goes to its default session, or to whichever session is
+running when that one isn't. A message to the laptop goes to the Claude session that last sent one
+from it while that Claude runs, or else to any of them.
 
 To have messages arrive without asking, install the hooks on each machine:
 

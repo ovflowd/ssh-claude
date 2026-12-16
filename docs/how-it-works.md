@@ -31,12 +31,19 @@ leaves the alternate screen, shows the cursor and discards the input the termina
 ## Agent forwarding
 
 A tmux session keeps the environment of the connection that created it, so after a reattach its
-`SSH_AUTH_SOCK` points at a socket that is gone. When the connection has a forwarded agent, each
-connection points `~/.ssh/ssh-claude-agent.sock` (`AGENT_LINK`) at its own socket, and the session
-uses the link. Commit signing, `git push` and `gh` keep working after a reattach.
+`SSH_AUTH_SOCK` points at a socket that is gone. When the connection has a forwarded agent, it
+points the session's link at its own socket, and the session uses the link. Commit signing,
+`git push` and `gh` keep working after a reattach.
 
-`FORWARD_AGENT=yes` adds `-A`. `ForwardAgent yes` in `~/.ssh/config` works too, and the link is
-made either way.
+Each session has its own link: `AGENT_LINK` (`~/.ssh/ssh-claude-agent.sock`) for the default
+session, and `~/.ssh/ssh-claude-agent.NAME.sock` for a session called NAME. One shared link would
+follow the latest window, and closing that window would leave every other session's link pointing
+at a socket that is gone. A session has one client at a time, so its link always belongs to the
+connection attached to it.
+
+`FORWARD_AGENT=yes` adds `-A` to that connection only. `ForwardAgent yes` in `~/.ssh/config` works
+too, and the link is made either way. The other connections (the bus, the clipboard loop, the
+session lookup) pass `-a`, which wins over both, as they never use the agent.
 
 ## Image clipboard
 

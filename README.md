@@ -100,7 +100,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `REMOTE_COMMAND` | `claude` | What runs in the session, through the remote user's login shell, so aliases work |
 | `SSH_OPTIONS` | none | Extra ssh options, split on spaces. Anything harder belongs in `~/.ssh/config` |
 | `FORWARD_AGENT` | `no` | `yes`: forward your ssh agent, as `ssh -A` does. See [security](docs/security.md) |
-| `AGENT_LINK` | `.ssh/ssh-claude-agent.sock` | Where the host keeps a link to the forwarded agent, under its home. Empty: no link |
+| `AGENT_LINK` | `.ssh/ssh-claude-agent.sock` | Where the host keeps the default session's link to the forwarded agent, under its home; session NAME uses `….NAME.sock`. Empty: no link |
 | `CLIPBOARD` | `auto` | The host's clipboard, for image paste: `auto`, `wayland`, `x11` or `none`. The session also gets that display |
 | `CLIPBOARD_DISPLAY` | found on the host | The host's `WAYLAND_DISPLAY` (`wayland-1`) or X11 `DISPLAY` (`:0`) |
 | `CLIPBOARD_INTERVAL` | `1.5` | Seconds between clipboard checks |
@@ -123,8 +123,8 @@ keyboard protocol, bracketed paste), which a dropped connection would leave behi
   connection. The session gets the host's `WAYLAND_DISPLAY` or `DISPLAY`, so Claude can read that
   clipboard: paste with Ctrl+V as you would locally.
 - **Agent forwarding**: a tmux session keeps the `SSH_AUTH_SOCK` of the connection that started it,
-  which is gone after a reattach. Each connection repoints a link to its own agent, and the session
-  uses the link, so signing commits and `git push` keep working.
+  which is gone after a reattach. Each connection repoints its session's own link to its agent, and
+  the session uses the link, so signing commits and `git push` keep working.
 - **The bus**: a mailbox per name in `~/.ssh-claude/bus/` on the host, so a Claude on your laptop and
   the one on the host can leave each other messages:
 

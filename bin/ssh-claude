@@ -24,6 +24,7 @@ BUS_NAME=
 BUS_DIR=.ssh-claude/bus
 BUS_POLL=3
 BUS_SSH_OPTS=()
+AGENT_OPTS=()
 
 CONFIG_FILE=${SSH_CLAUDE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ssh-claude/config}
 
@@ -141,15 +142,17 @@ check_config() {
   [ -n "$REMOTE_COMMAND" ] || die "REMOTE_COMMAND must not be empty"
   SSH_OPTS=()
   [ -z "$SSH_OPTIONS" ] || read -r -a SSH_OPTS <<<"$SSH_OPTIONS"
-  [ "$FORWARD_AGENT" = no ] || SSH_OPTS+=(-A)
+  [ "$FORWARD_AGENT" = no ] || AGENT_OPTS=(-A)
 }
 
 need_host() {
   [ -n "$HOST" ] || die "no host: run '$PROG init HOST', or set SSH_CLAUDE_HOST"
 }
 
+# Only the session's own connection forwards the agent. The others need none, and -a also wins over
+# -A in SSH_OPTIONS and ForwardAgent in ~/.ssh/config.
 remote() {
-  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
 }
 
 pick_session() {
@@ -231,7 +234,7 @@ clip_sync() {
   local tmp dir backend env types read write cnt last="" rlast="" h
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude.XXXXXX") || return
   tmp=$dir/clip.png
-  local copts=(${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$dir/cm")
+  local copts=(${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$dir/cm")
   # shellcheck disable=SC2329 # invoked indirectly
   rsh() { ssh "${copts[@]}" "$HOST" "$(in_sh "$1")"; }
   # shellcheck disable=SC2329 # invoked by the trap
@@ -302,8 +305,12 @@ cmd_open() {
   inner="$(session_display_env)exec env SSH_CLAUDE_SESSION=$(q "$sess") COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
   if [ -n "$AGENT_LINK" ]; then
     # The session keeps the SSH_AUTH_SOCK of the connection that started it. A link that each new
-    # connection repoints keeps agent forwarding working after a reattach.
-    link="\"\$HOME/$AGENT_LINK\""
+    # connection repoints keeps agent forwarding working after a reattach. Each session has its own,
+    # so closing another session's window can't leave it pointing at a socket that is gone. The
+    # default session keeps AGENT_LINK itself, so existing sessions keep working after an upgrade.
+    link=$AGENT_LINK
+    [ "$sess" = "$SESSION_PREFIX" ] || link=${AGENT_LINK%.sock}.$sess.sock
+    link="\"\$HOME/$link\""
     inner="[ -L $link ] && export SSH_AUTH_SOCK=$link; $inner"
     outer="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
   fi
@@ -319,7 +326,7 @@ cmd_open() {
     reset_terminal
   }
   trap 'finish; exit 130' INT TERM HUP
-  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -t "$HOST" "$(in_sh "$outer")"
+  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} ${AGENT_OPTS[@]+"${AGENT_OPTS[@]}"} -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -t "$HOST" "$(in_sh "$outer")"
   rc=$?
   trap - INT TERM HUP
   finish
@@ -339,7 +346,7 @@ bus_run() {
   if bus_local; then
     sh -c "$1"
   else
-    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} ${BUS_SSH_OPTS[@]+"${BUS_SSH_OPTS[@]}"} -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} ${BUS_SSH_OPTS[@]+"${BUS_SSH_OPTS[@]}"} -a -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
   fi
 }
 
@@ -535,7 +542,8 @@ HOST=$1
 # yes: forward your ssh agent (ssh -A), so signing and git over ssh work on the remote.
 #FORWARD_AGENT=no
 
-# Where the remote keeps a link to the current agent socket, under its home. Empty: no link.
+# Where the remote keeps the default session's link to its agent socket, under its home. Session
+# NAME uses the same path ending in .NAME.sock. Empty: no link.
 #AGENT_LINK=.ssh/ssh-claude-agent.sock
 
 # The host's clipboard, for image paste from a macOS client: auto, wayland, x11 or none.

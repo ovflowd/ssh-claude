@@ -11,8 +11,10 @@ copy the keys. That's why `FORWARD_AGENT` is `no` unless you set it. Forward onl
 trust as much as your laptop, and prefer an agent that asks before each use, such as 1Password or
 `ssh-add -c`.
 
-The link `~/.ssh/ssh-claude-agent.sock` points at the socket of the latest connection. When you
-disconnect, it points at a socket that is gone, so it grants nothing.
+Each session's link (`~/.ssh/ssh-claude-agent.sock` for the default session,
+`~/.ssh/ssh-claude-agent.NAME.sock` for the others) points at the socket of the connection attached
+to it. When you disconnect, it points at a socket that is gone, so it grants nothing. Only that
+connection forwards the agent: the bus, the clipboard loop and the session lookup connect with `-a`.
 
 ## The bus
 

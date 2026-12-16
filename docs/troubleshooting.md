@@ -35,7 +35,7 @@ Check that the connection forwards an agent: `FORWARD_AGENT=yes`, or `ForwardAge
 `~/.ssh/config`. Then, in the session:
 
 ```sh
-echo "$SSH_AUTH_SOCK"   # should be ~/.ssh/ssh-claude-agent.sock
+echo "$SSH_AUTH_SOCK"   # ~/.ssh/ssh-claude-agent.sock, or ~/.ssh/ssh-claude-agent.NAME.sock in session NAME
 ssh-add -l
 ```
 

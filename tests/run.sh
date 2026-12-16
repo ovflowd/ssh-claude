@@ -242,6 +242,27 @@ test_no_agent_no_link() {
   expect_file_line "$FAKE_DIR/claude.log" "sock="
 }
 
+test_agent_link_per_session() {
+  config 'HOST=fakehost'
+  SSH_AUTH_SOCK=$WORK/first.sock run
+  SSH_AUTH_SOCK=$WORK/second.sock run --session other
+  expect_rc 0
+  [ "$(readlink "$HOME/.ssh/ssh-claude-agent.other.sock")" = "$WORK/second.sock" ] || fail "no link of its own for session other"
+  [ "$(readlink "$HOME/.ssh/ssh-claude-agent.sock")" = "$WORK/first.sock" ] || fail "session other moved the default session's link"
+  expect_file_line "$FAKE_DIR/claude.log" "sock=$HOME/.ssh/ssh-claude-agent.other.sock"
+}
+
+test_only_the_session_connection_forwards_the_agent() {
+  config 'HOST=fakehost' 'FORWARD_AGENT=yes' 'SSH_OPTIONS=-A'
+  sessions 'claude 1'
+  run
+  expect_rc 0
+  run bus send someone hello
+  grep -q -- " -A -o ServerAlive.* -t fakehost" "$FAKE_DIR/ssh.log" || fail "the session connection lost -A: $(cat "$FAKE_DIR/ssh.log")"
+  ! grep '^ssh ' "$FAKE_DIR/ssh.log" | grep -v -- " -t fakehost" | grep -qv -- " -a " || fail "a helper connection forwards the agent: $(cat "$FAKE_DIR/ssh.log")"
+  [ "$(grep -c -- "^ssh .* -a " "$FAKE_DIR/ssh.log")" -ge 2 ] || fail "expected the session pick and the bus send with -a: $(cat "$FAKE_DIR/ssh.log")"
+}
+
 test_agent_link_off() {
   config 'HOST=fakehost' 'AGENT_LINK='
   SSH_AUTH_SOCK=$WORK/agent.sock run

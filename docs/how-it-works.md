@@ -45,6 +45,29 @@ connection attached to it.
 too, and the link is made either way. The other connections (the bus, the clipboard loop, the
 session lookup) pass `-a`, which wins over both, as they never use the agent.
 
+## The shared connection
+
+Everything but the session itself (the session lookup, `--list`, the bus and the clipboard loop)
+runs over one ssh connection to the host, shared by every `ssh-claude` process and Claude session
+on the machine (`ControlMaster`, with its socket in `~/.local/state/ssh-claude/`). So they log in
+once between them, and a key that needs a confirmation, such as one in 1Password, asks once. The
+connection stays open for 10 minutes after its last use.
+
+Those commands never log in by themselves (`ProxyCommand=false` makes them fail if the shared
+connection has just closed). The connection is opened in one place, by one process at a time:
+
+- At the terminal (`ssh-claude`, `--list`, `init`), the login can ask questions and takes as long
+  as it needs.
+- In the background (the bus, the clipboard loop), nobody may be there to confirm a key, so the
+  login runs with `BatchMode=yes` and gives up after `LOGIN_TIMEOUT` seconds. After it fails, every
+  background login on the machine pauses: 30 seconds, then twice as long after each failure, up to
+  15 minutes. A login that succeeds, from the terminal or the background, ends the pause.
+
+Without this, a watcher per Claude session and the clipboard loop each logged in again every few
+seconds while the key waited for a confirmation. sshd counts every unfinished or failed login
+against the client's address (`PerSourcePenalties`, `MaxStartups`), and soon refuses every
+connection from it, for everyone behind the same address, such as a VPN exit node.
+
 ## Image clipboard
 
 On a macOS client, `ssh-claude` starts a background loop for as long as ssh runs. Every
@@ -60,8 +83,7 @@ the display, which a session started over ssh doesn't have. So `ssh-claude` also
 `WAYLAND_DISPLAY` (with `XDG_RUNTIME_DIR`) or `DISPLAY` in the session it starts. `CLIPBOARD=none`
 leaves both out.
 
-Each check is a command on one shared ssh connection (`ControlMaster`), which the loop closes when
-it ends. With `CLIPBOARD=auto` the loop first checks the host for a Wayland socket and `wl-paste`,
+Each check is a command on [the shared connection](#the-shared-connection). With `CLIPBOARD=auto` the loop first checks the host for a Wayland socket and `wl-paste`,
 then for an X11 socket and `xclip`, and stops if it finds neither. Without `CLIPBOARD_DISPLAY` it
 takes `WAYLAND_DISPLAY` from the first `wayland-N` socket in `XDG_RUNTIME_DIR`, or else the first
 X11 display whose socket in `/tmp/.X11-unix` is yours. Another user's display, such as a second
@@ -88,8 +110,9 @@ the PID of its Claude process (`CLAUDE_PID`), and `from: NAME` outside Claude. R
 message.
 
 `ssh-claude bus` works on the host's own files when it has no `HOST`, or runs inside a session
-(`SSH_CLAUDE_SESSION` is set). Elsewhere it runs the same commands over ssh, with `BatchMode=yes`,
-so it fails instead of asking for a password.
+(`SSH_CLAUDE_SESSION` is set). Elsewhere it runs the same commands over
+[the shared connection](#the-shared-connection), opened in the background, so it fails instead of
+asking for a password, and fails at once while background logins pause.
 
 ### Delivery without asking
 
@@ -112,5 +135,6 @@ The watcher checks every `BUS_POLL` seconds:
 
 When it finds messages, it takes them, prints them and exits 2. The next `Stop` starts a new
 watcher. A lock per Claude session, under `$TMPDIR/ssh-claude-watch-UID/`, keeps it to one
-watcher, and the watcher exits when its Claude process does. On a client, the checks share one ssh
-connection (`ControlMaster`), and a failed check is tried again at the next one.
+watcher, and the watcher exits when its Claude process does. On a client, the checks run over
+[the shared connection](#the-shared-connection), and a failed check is tried again at the next one.
+While background logins pause, a check costs nothing on the host: it fails without connecting.

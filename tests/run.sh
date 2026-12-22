@@ -550,6 +550,73 @@ test_one_watcher_per_claude_session() {
   [ -z "$(find "$TMPDIR" -path '*ssh-claude-watch*' -mindepth 2)" ] || fail "locks left behind"
 }
 
+logins() {
+  grep -c -- ' -N ' "$FAKE_DIR/ssh.log" 2>/dev/null
+}
+
+expect_logins() {
+  [ "$(logins)" = "$1" ] || fail "$(logins) logins, expected $1: $(cat "$FAKE_DIR/ssh.log")"
+}
+
+test_helpers_share_one_login() {
+  config 'HOST=fakehost' 'BUS_NAME=laptop'
+  FAKE_NO_MASTER=1 run --list
+  FAKE_NO_MASTER=1 run bus send desk hello
+  FAKE_NO_MASTER=1 run bus peek desk
+  expect_rc 0
+  expect_out 1
+  expect_logins 1
+  ! grep '^ssh ' "$FAKE_DIR/ssh.log" | grep -v -e ' -N ' -e ' -O ' | grep -qv -- 'ProxyCommand=false' ||
+    fail "a command could log in by itself: $(cat "$FAKE_DIR/ssh.log")"
+}
+
+test_failed_background_login_pauses_every_process() {
+  config 'HOST=unreachable' 'BUS_NAME=laptop'
+  watch sid-1
+  expect_rc running
+  stop_watch
+  watch sid-2
+  stop_watch
+  run bus send desk hello
+  expect_rc 1
+  expect_out "could not reach unreachable"
+  expect_out "pause for"
+  expect_logins 1
+}
+
+test_hung_background_login_is_given_up() {
+  config 'HOST=fakehost' 'LOGIN_TIMEOUT=1'
+  FAKE_NO_MASTER=1 FAKE_LOGIN=hang run bus peek desk
+  expect_rc 1
+  expect_out "longer than LOGIN_TIMEOUT=1"
+  FAKE_NO_MASTER=1 run bus peek desk
+  expect_rc 1
+  expect_logins 1
+}
+
+test_one_login_at_a_time() {
+  config 'HOST=fakehost' 'LOGIN_TIMEOUT=2'
+  FAKE_NO_MASTER=1 FAKE_LOGIN=hang "$BASH_UNDER_TEST" "$CLI" bus peek desk >/dev/null 2>&1 &
+  local first=$!
+  sleep 0.5
+  FAKE_NO_MASTER=1 FAKE_LOGIN=hang run bus peek desk
+  expect_rc 1
+  expect_logins 1
+  wait "$first"
+}
+
+test_login_at_the_terminal_ends_the_pause() {
+  config 'HOST=fakehost' 'LOGIN_TIMEOUT=1'
+  FAKE_NO_MASTER=1 FAKE_LOGIN=hang run bus peek desk
+  expect_rc 1
+  FAKE_NO_MASTER=1 run --list
+  expect_rc 0
+  expect_logins 2
+  FAKE_NO_MASTER=1 run bus peek desk
+  expect_rc 0
+  [ -z "$(find "$HOME/.local/state/ssh-claude" -name '*.pause')" ] || fail "pause left behind"
+}
+
 test_hooks_install_and_uninstall() {
   command -v jq >/dev/null 2>&1 || return 0
   export SSH_CLAUDE_SETTINGS=$WORK/settings.json

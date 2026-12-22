@@ -90,5 +90,17 @@ That's tmux, not `ssh-claude`: add `set -s set-clipboard on` to the host's `~/.t
 
 ## `ssh-claude bus` asks nothing and fails
 
-The bus uses `BatchMode=yes`, so it never asks for a password. It needs a key, or an agent, that
-logs in without questions.
+The bus logs in in the background, with `BatchMode=yes`, so it never asks for a password. It needs a
+key, or an agent, that logs in without questions, or a confirmation (1Password) given within
+`LOGIN_TIMEOUT` seconds. After a failed login, background logins pause for up to 15 minutes, and
+the error says for how long. `ssh-claude --list` logs in at the terminal and ends the pause.
+
+## The host refuses every ssh connection (`Connection closed`, `kex_exchange_identification`)
+
+sshd may be refusing your address after too many unfinished or failed logins: look for
+`PerSourcePenalties` or `drop connection ... penalty` in its log (`journalctl -u sshd`). Older
+ssh-claude versions logged in again every few seconds when a key waited for a confirmation; update
+on every client, and the penalty runs out by itself within minutes. If several clients reach the
+host through one address, such as a VPN exit node or a NAT, they share the penalty. Connect to the
+host's own VPN address instead, or exempt the trusted range on the host with
+`PerSourcePenaltyExemptList`.

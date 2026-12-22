@@ -8,7 +8,7 @@ set -u
 
 VERSION=0.2.0
 PROG=ssh-claude
-KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR BUS_POLL"
+KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR BUS_POLL LOGIN_TIMEOUT"
 
 HOST=
 SESSION_PREFIX=claude
@@ -23,8 +23,13 @@ BUS=on
 BUS_NAME=
 BUS_DIR=.ssh-claude/bus
 BUS_POLL=3
-BUS_SSH_OPTS=()
+LOGIN_TIMEOUT=15
 AGENT_OPTS=()
+LINK_BASE=
+# After a failed background login, background logins pause for PAUSE_MIN seconds, doubling with
+# each failure up to PAUSE_MAX.
+PAUSE_MIN=30
+PAUSE_MAX=900
 
 CONFIG_FILE=${SSH_CLAUDE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ssh-claude/config}
 
@@ -136,6 +141,7 @@ check_config() {
   case $CLIPBOARD_DISPLAY in *[!A-Za-z0-9._:-]*) die "CLIPBOARD_DISPLAY may only hold letters, digits, '.', '_', ':' and '-'" ;; esac
   case $CLIPBOARD_INTERVAL in '' | *[!0-9.]*) die "CLIPBOARD_INTERVAL must be a number of seconds" ;; esac
   case $BUS_POLL in '' | *[!0-9.]*) die "BUS_POLL must be a number of seconds" ;; esac
+  case $LOGIN_TIMEOUT in '' | *[!0-9]* | 0) die "LOGIN_TIMEOUT must be a whole number of seconds, at least 1" ;; esac
   check_one FORWARD_AGENT "yes no"
   check_one CLIPBOARD "auto wayland x11 none"
   check_one BUS "on off"
@@ -149,16 +155,136 @@ need_host() {
   [ -n "$HOST" ] || die "no host: run '$PROG init HOST', or set SSH_CLAUDE_HOST"
 }
 
-# Only the session's own connection forwards the agent. The others need none, and -a also wins over
-# -A in SSH_OPTIONS and ForwardAgent in ~/.ssh/config.
+# Every connection but the session's own goes through one shared ssh connection to the host, the
+# link: the session lookup, the bus and the clipboard loop, from every process and Claude session on
+# this machine. So they log in once between them, and a key that needs a confirmation (1Password, a
+# security key) asks once, not every few seconds. Only the session's own connection forwards the
+# agent: -a wins over -A in SSH_OPTIONS and ForwardAgent in ~/.ssh/config. Our -o options come
+# first, as ssh keeps the first value it gets.
+link_init() {
+  local dir sum
+  [ -z "$LINK_BASE" ] || return 0
+  dir=${XDG_STATE_HOME:-$HOME/.local/state}/ssh-claude
+  { mkdir -p "$dir" && chmod 700 "$dir"; } || die "could not make $dir"
+  sum=$(printf '%s\n' "$HOST $SSH_OPTIONS" | cksum)
+  LINK_BASE=$dir/link-${sum%% *}
+}
+
+link_ssh() {
+  ssh -o "ControlPath=$LINK_BASE.sock" "$@"
+}
+
+link_up() {
+  link_ssh -a -O check "$HOST" >/dev/null 2>&1
+}
+
+# One process logs in at a time. A lock whose process is gone is taken over.
+link_lock() {
+  local mode=$1 tmp pid
+  tmp=$LINK_BASE.lock.$$
+  echo $$ >"$tmp" || return 1
+  while ! ln "$tmp" "$LINK_BASE.lock" 2>/dev/null; do
+    pid=$(cat "$LINK_BASE.lock" 2>/dev/null)
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$LINK_BASE.lock"
+      continue
+    fi
+    if [ "$mode" != fg ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    sleep 0.2
+  done
+  rm -f "$tmp"
+}
+
+# Opens the link unless it is open. In fg mode someone is at the terminal: the login may ask
+# questions and take as long as it needs. In bg mode nobody may be there to confirm a key, so the
+# login never asks for a password and is given up after LOGIN_TIMEOUT seconds, and after it fails
+# every background login on this machine pauses, longer after each failure. sshd counts each
+# unfinished or failed login against the client's address (PerSourcePenalties, MaxStartups), and
+# logins retried every few seconds get that address refused, for everyone behind it. A login that
+# succeeds, in either mode, ends the pause.
+link_open() {
+  local mode=${1:-bg} now resume=0 fails=0 pid i=0 rc wait
+  link_init
+  link_up && return 0
+  now=$(date +%s)
+  [ ! -f "$LINK_BASE.pause" ] || read -r resume fails <"$LINK_BASE.pause"
+  case $resume$fails in *[!0-9]*) resume=0 fails=0 ;; esac
+  [ "$mode" = fg ] || [ "$now" -ge "${resume:-0}" ] || return 1
+  link_lock "$mode" || return 1
+  if link_up; then
+    rm -f "$LINK_BASE.lock"
+    return 0
+  fi
+  set -- -o ControlMaster=yes -o ControlPersist=600 -o ConnectTimeout=10 -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a -f -N "$HOST"
+  if [ "$mode" = fg ]; then
+    link_ssh "$@" </dev/null >/dev/null 2>"$LINK_BASE.log"
+    rc=$?
+  else
+    link_ssh -o BatchMode=yes "$@" </dev/null >/dev/null 2>"$LINK_BASE.log" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ $i -ge $((LOGIN_TIMEOUT * 10)) ]; then
+        kill "$pid" 2>/dev/null
+        echo "login to $HOST took longer than LOGIN_TIMEOUT=$LOGIN_TIMEOUT seconds" >>"$LINK_BASE.log"
+        break
+      fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    wait "$pid"
+    rc=$?
+  fi
+  if [ "$rc" = 0 ] && link_up; then
+    rm -f "$LINK_BASE.pause" "$LINK_BASE.lock"
+    return 0
+  fi
+  if [ "$mode" != fg ]; then
+    fails=$((fails + 1))
+    wait=$PAUSE_MIN
+    i=1
+    while [ $i -lt "$fails" ] && [ "$wait" -lt "$PAUSE_MAX" ]; do
+      wait=$((wait * 2))
+      i=$((i + 1))
+    done
+    [ "$wait" -le "$PAUSE_MAX" ] || wait=$PAUSE_MAX
+    printf '%s %s\n' "$((now + wait))" "$fails" >"$LINK_BASE.pause"
+  fi
+  rm -f "$LINK_BASE.lock"
+  return 1
+}
+
+# Runs a command on the host through the link. ProxyCommand=false keeps ssh from logging in by
+# itself when the link has just closed: it fails at once instead.
+link_run() {
+  link_open "$1" || return 255
+  link_ssh -o ControlMaster=no -o ProxyCommand=false ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a "$HOST" "$(in_sh "$2")"
+}
+
+# Why the link is down, for a command someone is waiting on.
+link_why() {
+  local resume fails now
+  [ ! -s "$LINK_BASE.log" ] || sed 's/^/  /' "$LINK_BASE.log" >&2
+  if [ -f "$LINK_BASE.pause" ] && read -r resume fails <"$LINK_BASE.pause"; then
+    now=$(date +%s)
+    [ "$now" -ge "$resume" ] ||
+      echo "Background logins to $HOST pause for $((resume - now)) more seconds after $fails failed. Run '$PROG --list' to log in now." >&2
+  fi
+}
+
 remote() {
-  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+  link_run fg "$1"
 }
 
 pick_session() {
   local mode=$1 list name n=2
-  list=$(remote "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null; true") ||
+  list=$(remote "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null; true") || {
+    link_why
     die "could not reach $HOST"
+  }
   # A session is free if it does not exist, or exists with nobody attached.
   free() { ! grep -q "^$1 " <<<"$list" || grep -qx "$1 0" <<<"$list"; }
   unused() { ! grep -q "^$1 " <<<"$list"; }
@@ -242,19 +368,23 @@ clip_sync() {
   local tmp dir backend env types read write cnt last="" rlast="" h
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude.XXXXXX") || return
   tmp=$dir/clip.png
-  local copts=(${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -a -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$dir/cm")
   # shellcheck disable=SC2329 # invoked indirectly
-  rsh() { ssh "${copts[@]}" "$HOST" "$(in_sh "$1")"; }
+  rsh() { link_run bg "$1"; }
   # shellcheck disable=SC2329 # invoked by the trap
   stop() {
-    ssh "${copts[@]}" -O exit "$HOST" >/dev/null 2>&1
     rm -rf "$dir"
     exit 0
   }
   trap stop EXIT INT TERM HUP
 
   backend=$CLIPBOARD
-  [ "$backend" != auto ] || backend=$(clip_detect rsh)
+  while [ "$backend" = auto ]; do
+    if link_open bg; then
+      backend=$(clip_detect rsh)
+    else
+      sleep "$CLIPBOARD_INTERVAL"
+    fi
+  done
   case $backend in
     wayland)
       types='wl-paste --list-types'
@@ -354,7 +484,7 @@ bus_run() {
   if bus_local; then
     sh -c "$1"
   else
-    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} ${BUS_SSH_OPTS[@]+"${BUS_SSH_OPTS[@]}"} -a -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(in_sh "$1")"
+    link_run bg "$1"
   fi
 }
 
@@ -448,7 +578,7 @@ session_running() {
 }
 
 cmd_watch() {
-  local me session=${SSH_CLAUDE_SESSION:-} input="" sid lockdir lock claude label dirs script out cm="" d
+  local me session=${SSH_CLAUDE_SESSION:-} input="" sid lockdir lock claude label dirs script out d
   me=$(bus_me)
   [ $# -eq 0 ] || me=$1
   [ -t 0 ] || input=$(cat)
@@ -466,17 +596,9 @@ cmd_watch() {
     mkdir "$lock" 2>/dev/null || exit 0
   fi
   echo $$ >"$lock/pid"
-  if ! bus_local; then
-    cm=$(mktemp -d "${TMPDIR:-/tmp}/ssh-claude.XXXXXX")
-    BUS_SSH_OPTS=(-o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$cm/cm")
-  fi
   # shellcheck disable=SC2329 # invoked by the trap
   unlock() {
     rm -rf "$lock"
-    if [ -n "$cm" ]; then
-      ssh "${BUS_SSH_OPTS[@]}" -O exit "$HOST" >/dev/null 2>&1
-      rm -rf "$cm"
-    fi
   }
   trap unlock EXIT
   trap 'exit 0' INT TERM HUP
@@ -525,6 +647,10 @@ cmd_bus() {
   esac
   dir=$(bus_dir "$who") || exit 1
   shift 2
+  bus_local || link_open bg || {
+    link_why
+    die "could not reach $HOST"
+  }
   case $sub in
     send)
       from=$(bus_me)
@@ -625,6 +751,10 @@ HOST=$1
 #BUS_DIR=.ssh-claude/bus
 # Seconds between mailbox checks while a Claude session waits for messages.
 #BUS_POLL=3
+
+# Seconds a background login (the bus, the clipboard) may take, for example while 1Password waits
+# for a confirmation, before it is given up. Keep it below the host's sshd LoginGraceTime.
+#LOGIN_TIMEOUT=15
 EOF
 }
 

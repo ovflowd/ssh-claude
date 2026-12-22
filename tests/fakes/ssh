@@ -1,14 +1,34 @@
 #!/bin/sh
 # Runs the "remote" command locally, through $FAKE_LOGIN_SHELL, as the host "fakehost". The host "unreachable" fails like ssh.
+# The shared connection counts as open unless FAKE_NO_MASTER is set; then a login (-N) opens it,
+# or hangs with FAKE_LOGIN=hang, as a key waiting for a confirmation does.
 printf 'ssh %s\n' "$*" >>"$FAKE_DIR/ssh.log"
+ctl="" login=""
 while [ $# -gt 0 ]; do
   case $1 in
-    -O) exit 0 ;;
-    -[bcDEeFIiJLlmOopQRSWw]) shift 2 ;;
+    -O)
+      ctl=$2
+      shift 2
+      ;;
+    -N)
+      login=1
+      shift
+      ;;
+    -[bcDEeFIiJLlmopQRSWw]) shift 2 ;;
     -*) shift ;;
     *) break ;;
   esac
 done
+if [ "$ctl" = check ]; then
+  [ "$1" != unreachable ] && { [ -z "${FAKE_NO_MASTER:-}" ] || [ -f "$FAKE_DIR/master" ]; }
+  exit
+fi
+[ -z "$ctl" ] || exit 0
 [ "$1" = unreachable ] && { echo "ssh: Could not resolve hostname unreachable" >&2; exit 255; }
+if [ -n "$login" ]; then
+  [ "${FAKE_LOGIN:-}" != hang ] || exec sleep 30
+  touch "$FAKE_DIR/master"
+  exit 0
+fi
 shift
 exec "${FAKE_LOGIN_SHELL:-sh}" -c "$*"

@@ -108,6 +108,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `BUS_NAME` | the short host name | This machine's name on the bus, shown as `from:` |
 | `BUS_DIR` | `.ssh-claude/bus` | Where the mailboxes live on the host, under its home |
 | `BUS_POLL` | `3` | Seconds between mailbox checks while a Claude session waits for messages |
+| `LOGIN_TIMEOUT` | `15` | Seconds a background login (bus, clipboard) may wait, for example on a 1Password confirmation, before it gives up. Keep it below the host's sshd `LoginGraceTime` |
 
 ## How it works
 

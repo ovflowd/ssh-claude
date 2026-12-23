@@ -8,7 +8,7 @@ set -u
 
 VERSION=0.2.0
 PROG=ssh-claude
-KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR BUS_POLL LOGIN_TIMEOUT"
+KEYS="HOST SESSION_PREFIX REMOTE_COMMAND SSH_OPTIONS FORWARD_AGENT AGENT_LINK CLIPBOARD CLIPBOARD_DISPLAY CLIPBOARD_INTERVAL BUS BUS_NAME BUS_DIR BUS_POLL LOGIN_TIMEOUT TAB_RESUME"
 
 HOST=
 SESSION_PREFIX=claude
@@ -24,8 +24,19 @@ BUS_NAME=
 BUS_DIR=.ssh-claude/bus
 BUS_POLL=3
 LOGIN_TIMEOUT=15
+TAB_RESUME=on
 AGENT_OPTS=()
 LINK_BASE=
+TAB_KEY=
+TAB_TOKEN=
+TAB_SESS=
+TAB_ID=
+TAB_CLAIMED=
+TAB_LEADER=
+PICKED_EXISTS=0
+PICKED=
+# On the host, where each tab's Claude conversation id is kept, under the home directory.
+TAB_DIR=.ssh-claude/tabs
 # After a failed background login, background logins pause for PAUSE_MIN seconds, doubling with
 # each failure up to PAUSE_MAX.
 PAUSE_MIN=30
@@ -145,6 +156,7 @@ check_config() {
   check_one FORWARD_AGENT "yes no"
   check_one CLIPBOARD "auto wayland x11 none"
   check_one BUS "on off"
+  check_one TAB_RESUME "on off"
   [ -n "$REMOTE_COMMAND" ] || die "REMOTE_COMMAND must not be empty"
   SSH_OPTS=()
   [ -z "$SSH_OPTIONS" ] || read -r -a SSH_OPTS <<<"$SSH_OPTIONS"
@@ -161,11 +173,16 @@ need_host() {
 # security key) asks once, not every few seconds. Only the session's own connection forwards the
 # agent: -a wins over -A in SSH_OPTIONS and ForwardAgent in ~/.ssh/config. Our -o options come
 # first, as ssh keeps the first value it gets.
+state_dir() {
+  local dir=${XDG_STATE_HOME:-$HOME/.local/state}/ssh-claude
+  { mkdir -p "$dir" && chmod 700 "$dir"; } || die "could not make $dir"
+  printf '%s' "$dir"
+}
+
 link_init() {
   local dir sum
   [ -z "$LINK_BASE" ] || return 0
-  dir=${XDG_STATE_HOME:-$HOME/.local/state}/ssh-claude
-  { mkdir -p "$dir" && chmod 700 "$dir"; } || die "could not make $dir"
+  dir=$(state_dir) || exit 1
   sum=$(printf '%s\n' "$HOST $SSH_OPTIONS" | cksum)
   LINK_BASE=$dir/link-${sum%% *}
 }
@@ -279,28 +296,121 @@ remote() {
   link_run fg "$1"
 }
 
+new_uuid() {
+  local u
+  u=$(uuidgen 2>/dev/null | tr 'A-F' 'a-f')
+  case $u in
+    ????????-????-????-????-????????????) ;;
+    *) u=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)\(.\{12\}\)$/\1-\2-\3-\4-\5/') ;;
+  esac
+  printf '%s' "$u"
+}
+
+# A terminal tab is its tty and the process that leads it (the tab's shell or login), so the key
+# lasts as long as the tab, and a new tab that gets the same tty gets a new key.
+tab_key() {
+  local tty leader
+  tty=$(tty 2>/dev/null) || return 0
+  tty=${tty#/dev/}
+  leader=$(ps -t "$tty" -o pid= -o ppid= 2>/dev/null |
+    awk '{ p[$1] = $2 } END { for (k in p) if (!(p[k] in p) && (m == "" || k + 0 < m + 0)) m = k; print m }')
+  case $leader in '' | *[!0-9]*) return 0 ;; esac
+  printf '%s %s' "$(printf '%s' "$tty" | tr '/' '-')" "$leader"
+}
+
+# Reads this tab's record: "TOKEN SESSION LEADER", in the state directory under the tab's key. TOKEN
+# names the record on the host that holds the tab's Claude conversation id. Records of tabs that
+# are gone are removed; the sessions of tabs still open are theirs (TAB_CLAIMED).
+tab_load() {
+  local dir key leader f tok s pid
+  [ "$TAB_RESUME" = on ] || return 0
+  if [ -n "${SSH_CLAUDE_TAB_KEY:-}" ]; then
+    key=$SSH_CLAUDE_TAB_KEY leader=""
+  else
+    read -r key leader <<<"$(tab_key)"
+  fi
+  case $key in '' | *[!A-Za-z0-9._-]*) return 0 ;; esac
+  TAB_KEY=$key
+  dir=$(state_dir)/tabs || exit 1
+  mkdir -p "$dir" || return 0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    tok="" s="" pid=""
+    read -r tok s pid <"$f"
+    if [ "${f##*/}" = "$TAB_KEY" ]; then
+      [ "$pid" = "$leader" ] || continue
+      case $tok in *[!a-f0-9-]*) tok="" ;; esac
+      case $s in *[!A-Za-z0-9_-]*) s="" ;; esac
+      TAB_TOKEN=$tok TAB_SESS=$s
+    # Not kill -0: on macOS a tab's leader is login, which runs as root.
+    elif [ -n "$pid" ] && ! ps -p "$pid" >/dev/null 2>&1; then
+      rm -f "$f"
+    else
+      TAB_CLAIMED+="$s"$'\n'
+    fi
+  done
+  TAB_LEADER=$leader
+}
+
+tab_save() {
+  [ -n "$TAB_KEY" ] && [ -n "$TAB_TOKEN" ] || return 0
+  printf '%s %s %s\n' "$TAB_TOKEN" "$1" "${TAB_LEADER:-}" >"$(state_dir)/tabs/$TAB_KEY"
+}
+
+# Sets PICKED to the session to open. With a record for this tab, and no arguments for Claude, it is
+# the tab's own session: reattached if it runs with nobody attached, or started again on the tab's
+# Claude conversation (TAB_ID) if it has ended. Otherwise it is the first free name: a session that
+# doesn't exist, or (in auto mode) one nobody is attached to, unless another open tab owns it.
 pick_session() {
-  local mode=$1 list name n=2
-  list=$(remote "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null; true") || {
+  local mode=$1 nargs=$2 list script name n=2
+  script="tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null; true"
+  [ -z "$TAB_TOKEN" ] || script+="; printf '@tab %s\\n' \"\$(cat \"\$HOME/$TAB_DIR/$TAB_TOKEN\" 2>/dev/null)\""
+  list=$(remote "$script") || {
     link_why
     die "could not reach $HOST"
   }
-  # A session is free if it does not exist, or exists with nobody attached.
-  free() { ! grep -q "^$1 " <<<"$list" || grep -qx "$1 0" <<<"$list"; }
-  unused() { ! grep -q "^$1 " <<<"$list"; }
+  TAB_ID=$(sed -n 's/^@tab \([a-f0-9-]*\)$/\1/p' <<<"$list")
+  list=$(grep -v '^@tab ' <<<"$list")
+  claimed() { grep -qxF -- "$1" <<<"$TAB_CLAIMED"; }
+  unused() { ! claimed "$1" && ! grep -q "^$1 " <<<"$list"; }
+  free() { ! claimed "$1" && { ! grep -q "^$1 " <<<"$list" || grep -qx "$1 0" <<<"$list"; }; }
+
+  if [ "$mode" = auto ] && [ "$nargs" = 0 ] && [ -n "$TAB_SESS" ]; then
+    if grep -qx "$TAB_SESS 0" <<<"$list"; then
+      PICKED=$TAB_SESS
+      PICKED_EXISTS=1
+      TAB_ID=""
+      return 0
+    fi
+    if [ -n "$TAB_ID" ] && ! grep -q "^$TAB_SESS " <<<"$list"; then
+      mode=resume
+      if unused "$TAB_SESS"; then
+        PICKED=$TAB_SESS
+        PICKED_EXISTS=0
+        return 0
+      fi
+    fi
+  fi
+  # Anything but a resume starts a new conversation for this tab.
+  if [ "$mode" != resume ]; then
+    TAB_ID=""
+    [ -z "$TAB_KEY" ] || TAB_TOKEN=$(new_uuid)
+  fi
   name=$SESSION_PREFIX
-  if [ "$mode" = new ]; then
-    while ! unused "$name"; do
-      name=$SESSION_PREFIX-$n
-      n=$((n + 1))
-    done
-  else
+  if [ "$mode" = auto ]; then
     while ! free "$name"; do
       name=$SESSION_PREFIX-$n
       n=$((n + 1))
     done
+  else
+    while ! unused "$name"; do
+      name=$SESSION_PREFIX-$n
+      n=$((n + 1))
+    done
   fi
-  printf '%s' "$name"
+  PICKED=$name
+  PICKED_EXISTS=0
+  ! grep -q "^$name " <<<"$list" || PICKED_EXISTS=1
 }
 
 # Claude Code turns on keyboard, mouse, focus and paste modes. When the connection drops it cannot
@@ -429,18 +539,36 @@ can_sync_clipboard() {
 }
 
 cmd_open() {
-  local mode=$1 sess=$2 rc syncpid="" cmd arg inner outer="" link
+  local mode=$1 sess=$2 rc syncpid="" cmd arg inner outer="" link tabenv="" id=""
   shift 2
   need_host
   case $mode in
-    auto | new) sess=$(pick_session "$mode") || exit 1 ;;
+    auto | new)
+      tab_load
+      pick_session "$mode" $#
+      sess=$PICKED
+      ;;
     attach) sess=$SESSION_PREFIX ;;
   esac
   case $sess in '' | *[!A-Za-z0-9_-]*) die "a session name may only hold letters, digits, '_' and '-'" ;; esac
 
   cmd=$REMOTE_COMMAND
   for arg in "$@"; do cmd+=" $(q "$arg")"; done
-  inner="$(session_display_env)exec env SSH_CLAUDE_SESSION=$(q "$sess") COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
+  if [ -n "$TAB_KEY" ] && [ -n "$TAB_TOKEN" ] && [ "$PICKED_EXISTS" = 0 ]; then
+    # The host keeps the tab's conversation id under its token. A new conversation gets its id
+    # here; the bus watcher's SessionStart hook updates it after /clear or /resume. A resume whose
+    # conversation was never saved (Claude quit before the first message) starts it afresh.
+    tabenv="SSH_CLAUDE_TAB=$(q "$TAB_TOKEN") "
+    if [ -n "$TAB_ID" ]; then
+      cmd="$cmd --resume $(q "$TAB_ID") || $cmd --session-id $(q "$TAB_ID")"
+    elif [ $# = 0 ]; then
+      id=$(new_uuid)
+      cmd+=" --session-id $(q "$id")"
+      outer="mkdir -p \"\$HOME/$TAB_DIR\" && printf '%s\\n' $(q "$id") >\"\$HOME/$TAB_DIR/$TAB_TOKEN\"; find \"\$HOME/$TAB_DIR\" -type f -mtime +30 -exec rm -f {} + 2>/dev/null; "
+    fi
+  fi
+  [ "$mode" != auto ] && [ "$mode" != new ] || tab_save "$sess"
+  inner="$(session_display_env)exec env SSH_CLAUDE_SESSION=$(q "$sess") ${tabenv}COLORTERM=truecolor CLAUDE_CODE_TMUX_TRUECOLOR=1 \"\$SHELL\" -lic $(q "$cmd")"
   if [ -n "$AGENT_LINK" ]; then
     # The session keeps the SSH_AUTH_SOCK of the connection that started it. A link that each new
     # connection repoints keeps agent forwarding working after a reattach. Each session has its own,
@@ -450,7 +578,7 @@ cmd_open() {
     [ "$sess" = "$SESSION_PREFIX" ] || link=${AGENT_LINK%.sock}.$sess.sock
     link="\"\$HOME/$link\""
     inner="[ -L $link ] && export SSH_AUTH_SOCK=$link; $inner"
-    outer="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
+    outer+="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
   fi
   outer+="exec tmux -u new-session -A -D -s $(q "$sess") $(q "$(in_sh "$inner")")"
 
@@ -583,6 +711,12 @@ cmd_watch() {
   [ $# -eq 0 ] || me=$1
   [ -t 0 ] || input=$(cat)
   sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
+  # In a session a client tab opened, keep the tab's conversation id current, so the tab resumes the
+  # conversation it shows after /clear or /resume.
+  case ${SSH_CLAUDE_TAB:-} in
+    '' | *[!a-f0-9-]*) ;;
+    *) [ -z "$sid" ] || { mkdir -p "$HOME/$TAB_DIR" && printf '%s\n' "$sid" >"$HOME/$TAB_DIR/$SSH_CLAUDE_TAB"; } ;;
+  esac
   claude=$(claude_ancestor)
   label=$(bus_session)
 
@@ -755,6 +889,10 @@ HOST=$1
 # Seconds a background login (the bus, the clipboard) may take, for example while 1Password waits
 # for a confirmation, before it is given up. Keep it below the host's sshd LoginGraceTime.
 #LOGIN_TIMEOUT=15
+
+# on: running ssh-claude again in the same terminal tab reopens that tab's session, or resumes its
+# Claude conversation if Claude was quit. REMOTE_COMMAND must take Claude's --resume and --session-id.
+#TAB_RESUME=on
 EOF
 }
 

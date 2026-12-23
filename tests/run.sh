@@ -617,6 +617,105 @@ test_login_at_the_terminal_ends_the_pause() {
   [ -z "$(find "$HOME/.local/state/ssh-claude" -name '*.pause')" ] || fail "pause left behind"
 }
 
+# Runs ssh-claude as the terminal tab $1.
+tab() {
+  local key=$1
+  shift
+  SSH_CLAUDE_TAB_KEY=$key run "$@"
+}
+
+tab_token() {
+  cut -d' ' -f1 "$HOME/.local/state/ssh-claude/tabs/$1"
+}
+
+claude_arg_after() {
+  sed -n "/^arg=$1\$/{n;s/^arg=//p;}" "$FAKE_DIR/claude.log"
+}
+
+test_tab_starts_its_own_conversation() {
+  config 'HOST=fakehost'
+  tab t1
+  expect_rc 0
+  expect_file_line "$FAKE_DIR/claude.log" "arg=--session-id"
+  local id token
+  id=$(claude_arg_after --session-id)
+  token=$(tab_token t1)
+  [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail "not a UUID: $id"
+  expect_file_line "$HOME/.ssh-claude/tabs/$token" "$id"
+  expect_file_line "$FAKE_DIR/claude.log" "tab=$token"
+}
+
+test_tab_resumes_its_conversation_after_claude_quit() {
+  config 'HOST=fakehost'
+  tab t1
+  local id
+  id=$(claude_arg_after --session-id)
+  tab t1
+  expect_rc 0
+  expect_session claude
+  [ "$(claude_arg_after --resume)" = "$id" ] || fail "did not resume $id: $(cat "$FAKE_DIR/claude.log")"
+}
+
+test_tab_reattaches_its_own_session() {
+  config 'HOST=fakehost'
+  tab t1
+  sessions 'claude 1'
+  tab t2
+  expect_session claude-2
+  sessions 'claude 0' 'claude-2 0'
+  : >"$FAKE_DIR/tmux.log"
+  tab t2
+  expect_session claude-2
+  ! grep -q -- '--resume\|--session-id' "$FAKE_DIR/claude.log" || fail "a running session got new arguments"
+}
+
+test_tab_leaves_other_open_tabs_sessions() {
+  config 'HOST=fakehost'
+  tab t1
+  sessions 'claude 0'
+  tab t2
+  expect_session claude-2
+}
+
+test_tab_follows_clear_and_resume() {
+  config 'HOST=fakehost' 'BUS_NAME=desk'
+  tab t1
+  local token new=1111aaaa-0000-4000-8000-000000000001
+  token=$(tab_token t1)
+  printf '{"session_id": "%s", "hook_event_name": "SessionStart"}' "$new" |
+    SSH_CLAUDE_SESSION=claude SSH_CLAUDE_TAB=$token "$BASH_UNDER_TEST" "$CLI" bus watch 2>/dev/null &
+  WATCH_PID=$!
+  sleep 0.5
+  stop_watch
+  tab t1
+  [ "$(claude_arg_after --resume)" = "$new" ] || fail "did not resume $new: $(cat "$FAKE_DIR/claude.log")"
+}
+
+test_tab_resume_without_a_saved_conversation_starts_it() {
+  config 'HOST=fakehost'
+  tab t1
+  local id
+  id=$(claude_arg_after --session-id)
+  FAKE_NO_CONVERSATION=1 tab t1
+  expect_rc 0
+  [ -f "$FAKE_DIR/claude.resume" ] || fail "no resume was tried"
+  [ "$(claude_arg_after --session-id)" = "$id" ] || fail "did not start $id: $(cat "$FAKE_DIR/claude.log")"
+}
+
+test_tab_with_claude_arguments_adds_none() {
+  config 'HOST=fakehost'
+  tab t1 -- -c
+  ! grep -q -- 'arg=--session-id' "$FAKE_DIR/claude.log" || fail "added --session-id to the user's arguments"
+  expect_file_line "$FAKE_DIR/claude.log" "arg=-c"
+}
+
+test_tab_resume_off() {
+  config 'HOST=fakehost' 'TAB_RESUME=off'
+  tab t1
+  ! grep -q -- 'arg=--session-id' "$FAKE_DIR/claude.log" || fail "TAB_RESUME=off still sets an id"
+  [ ! -e "$HOME/.local/state/ssh-claude/tabs/t1" ] || fail "TAB_RESUME=off still records the tab"
+}
+
 test_hooks_install_and_uninstall() {
   command -v jq >/dev/null 2>&1 || return 0
   export SSH_CLAUDE_SETTINGS=$WORK/settings.json

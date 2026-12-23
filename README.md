@@ -66,7 +66,7 @@ $ ssh-claude --session review    # a session by name
 
 | Option | What it does |
 |---|---|
-| none | Reattaches the default session if nobody is attached to it, or else the first free `claude-N` |
+| none | Reopens this terminal tab's session, or resumes its Claude conversation if Claude was quit. In a tab without one, it reattaches the default session if nobody is attached to it and no other open tab owns it, or else the first free `claude-N` |
 | `--session NAME` | Opens the session `NAME`, taking it over if another terminal has it |
 | `--attach` | Takes over the default session, even if another terminal has it |
 | `--new` | Opens a new session, never an existing one |
@@ -109,6 +109,7 @@ Each key can also be set as `SSH_CLAUDE_<KEY>` in the environment, which wins ov
 | `BUS_DIR` | `.ssh-claude/bus` | Where the mailboxes live on the host, under its home |
 | `BUS_POLL` | `3` | Seconds between mailbox checks while a Claude session waits for messages |
 | `LOGIN_TIMEOUT` | `15` | Seconds a background login (bus, clipboard) may wait, for example on a 1Password confirmation, before it gives up. Keep it below the host's sshd `LoginGraceTime` |
+| `TAB_RESUME` | `on` | `off`: a terminal tab doesn't remember its session and conversation. With `on`, `REMOTE_COMMAND` must take Claude's `--resume` and `--session-id` |
 
 ## How it works
 

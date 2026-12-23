@@ -7,9 +7,29 @@ Before it connects, `ssh-claude` runs `tmux list-sessions` on the host and picks
 1. `--session NAME` and `--attach` use that name, or `SESSION_PREFIX`, and take the session over
    from any other terminal (`tmux new-session -D`).
 2. `--new` takes the first of `claude`, `claude-2`, `claude-3`... with no session at all.
-3. Otherwise it takes the first of those names that has no session, or a session nobody is
-   attached to. So the default session comes back after a dropped connection, and a second terminal
-   gets `claude-2` instead of stealing the first.
+3. Otherwise, without arguments for Claude, a terminal tab gets its own session back: reattached if
+   it still runs with nobody attached (the connection dropped), or started again with
+   `claude --resume ID` on the tab's conversation if it has ended (Claude was quit).
+4. Otherwise it takes the first of those names that has no session, or a session nobody is
+   attached to, skipping the sessions of other open tabs. A second terminal gets `claude-2` instead
+   of stealing the first.
+
+### Terminal tabs
+
+`TAB_RESUME=on` (the default) ties a session and its Claude conversation to the terminal tab that
+opened it. A tab is its tty and the process that leads it (the tab's shell, or `login` on macOS),
+so the key lasts as long as the tab, and a new tab that reuses the tty is a new tab. The client
+keeps one record per tab in `~/.local/state/ssh-claude/tabs/`: the session's name and a random
+token. Records of closed tabs are removed the next time `ssh-claude` runs. `SSH_CLAUDE_TAB_KEY`
+names the tab instead, for a terminal where the tty doesn't identify it.
+
+The host keeps the tab's conversation id in `~/.ssh-claude/tabs/TOKEN`. A new session starts
+Claude with `--session-id`, and writes that id there. With [the bus hooks](#delivery-without-asking)
+installed on the host, the `SessionStart` hook writes the id again whenever Claude starts a new
+conversation in that session (`/clear`, `/resume`), so the tab resumes the conversation it showed
+last; without them it resumes the one the session started with. A resume whose conversation was
+never saved, because Claude was quit before the first message, starts that id afresh. Ids unused
+for 30 days are removed.
 
 Then it runs, on the host, `tmux -u new-session -A -D -s NAME` with your login shell around
 `REMOTE_COMMAND` and Claude's arguments: `$SHELL -lic 'claude ...'`. The login shell loads your

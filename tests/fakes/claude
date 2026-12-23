@@ -1,6 +1,12 @@
 #!/bin/sh
+# Logs what it was started with. With FAKE_NO_CONVERSATION set, --resume fails as for an id with no
+# saved conversation.
+if [ -n "${FAKE_NO_CONVERSATION:-}" ]; then
+  for a; do [ "$a" != --resume ] || { echo "resume=failed" >>"$FAKE_DIR/claude.resume"; exit 1; }; done
+fi
 {
   echo "session=$SSH_CLAUDE_SESSION"
+  echo "tab=${SSH_CLAUDE_TAB:-}"
   echo "sock=${SSH_AUTH_SOCK:-}"
   echo "color=$COLORTERM"
   echo "wayland=${WAYLAND_DISPLAY-unset}"

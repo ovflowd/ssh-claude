@@ -13,7 +13,9 @@ trust as much as your laptop, and prefer an agent that asks before each use, suc
 
 Each session's link (`~/.ssh/ssh-claude-agent.sock` for the default session,
 `~/.ssh/ssh-claude-agent.NAME.sock` for the others) points at the socket of the connection attached
-to it. When you disconnect, it points at a socket that is gone, so it grants nothing. Only that
+to it. When you disconnect, it points at a socket that is gone, so it grants nothing until your next
+connection with a forwarded agent, from any machine, takes over every such dead link. Jobs still
+running in that session, such as `claude --bg`, can then use that agent. Only the session
 connection forwards the agent: the bus, the clipboard loop and the session lookup connect with `-a`.
 
 ## The bus

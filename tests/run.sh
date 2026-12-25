@@ -244,12 +244,24 @@ test_no_agent_no_link() {
 
 test_agent_link_per_session() {
   config 'HOST=fakehost'
+  touch "$WORK/first.sock"
   SSH_AUTH_SOCK=$WORK/first.sock run
   SSH_AUTH_SOCK=$WORK/second.sock run --session other
   expect_rc 0
   [ "$(readlink "$HOME/.ssh/ssh-claude-agent.other.sock")" = "$WORK/second.sock" ] || fail "no link of its own for session other"
   [ "$(readlink "$HOME/.ssh/ssh-claude-agent.sock")" = "$WORK/first.sock" ] || fail "session other moved the default session's link"
   expect_file_line "$FAKE_DIR/claude.log" "sock=$HOME/.ssh/ssh-claude-agent.other.sock"
+}
+
+test_dead_agent_links_are_repointed() {
+  config 'HOST=fakehost'
+  SSH_AUTH_SOCK=$WORK/gone.sock run
+  SSH_AUTH_SOCK=$WORK/also-gone.sock run --session other
+  touch "$WORK/new.sock"
+  SSH_AUTH_SOCK=$WORK/new.sock run --session third
+  expect_rc 0
+  [ "$(readlink "$HOME/.ssh/ssh-claude-agent.sock")" = "$WORK/new.sock" ] || fail "dead default link not repointed"
+  [ "$(readlink "$HOME/.ssh/ssh-claude-agent.other.sock")" = "$WORK/new.sock" ] || fail "dead session link not repointed"
 }
 
 test_only_the_session_connection_forwards_the_agent() {

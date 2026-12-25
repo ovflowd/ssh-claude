@@ -578,7 +578,9 @@ cmd_open() {
     [ "$sess" = "$SESSION_PREFIX" ] || link=${AGENT_LINK%.sock}.$sess.sock
     link="\"\$HOME/$link\""
     inner="[ -L $link ] && export SSH_AUTH_SOCK=$link; $inner"
-    outer+="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; fi; "
+    outer+="if [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then mkdir -p -m 700 \"\$(dirname $link)\" && ln -sfn \"\$SSH_AUTH_SOCK\" $link; "
+    # Jobs that outlive their connection, such as claude --bg, may still hold another session's link.
+    outer+="for l in \"\$HOME/$AGENT_LINK\" \"\$HOME/${AGENT_LINK%.sock}\".*.sock; do [ ! -L \"\$l\" ] || [ -e \"\$l\" ] || ln -sfn \"\$SSH_AUTH_SOCK\" \"\$l\"; done; fi; "
   fi
   outer+="exec tmux -u new-session -A -D -s $(q "$sess") $(q "$(in_sh "$inner")")"
 

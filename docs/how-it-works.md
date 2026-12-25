@@ -61,6 +61,10 @@ follow the latest window, and closing that window would leave every other sessio
 at a socket that is gone. A session has one client at a time, so its link always belongs to the
 connection attached to it.
 
+A job that outlives its connection, such as `claude --bg`, can be left holding a link whose socket
+is gone. So each connection with a forwarded agent also points every such dead link at its own
+socket. Links that still work are left alone.
+
 `FORWARD_AGENT=yes` adds `-A` to that connection only. `ForwardAgent yes` in `~/.ssh/config` works
 too, and the link is made either way. The other connections (the bus, the clipboard loop, the
 session lookup) pass `-a`, which wins over both, as they never use the agent.
